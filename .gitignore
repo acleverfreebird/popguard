@@ -1,0 +1,49 @@
+# ---- Rust / Cargo build output ----
+/target/
+**/target/
+*.pdb
+*.rlib
+*.rmeta
+
+# ---- Compiled binaries (root-level build artifacts) ----
+/defilter.exe
+*.exe
+*.dll
+*.lib
+*.o
+*.obj
+*.dSYM/
+
+# ---- Local runtime state / user-specific config ----
+# 运行时生成的本机配置（窗口主题、用户自定义规则），不入库
+/defilter_config.json
+*.local.json
+*.log
+logs/
+
+# ---- Generated screenshots & test artifacts ----
+tools/shots/
+tools/out/
+*.png.orig
+
+# ---- Editors / IDE ----
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.cachedir/
+
+# ---- OS junk ----
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.DS_Store
+
+# ---- Env / secrets (in case they appear later) ----
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets.*

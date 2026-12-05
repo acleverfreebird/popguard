@@ -1,0 +1,962 @@
+//! Win32 侧：窗口枚举、属性读取、销毁动作，以及基于 SetWinEventHook 的全局窗口监控线程。
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetPropW, GetSystemMetrics, GetWindow,
+    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetPropW, SetWindowPos, ShowWindow, TranslateMessage,
+    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
+    SetForegroundWindow, WM_CLOSE, WM_HOTKEY, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME,
+};
+
+use crate::config::{Action, Config, RuleKind};
+
+const EVENT_OBJECT_SHOW: u32 = 0x8002;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+/// 系统自身窗口 / 桌面元素：永不处理
+const IGNORED_EXE: &[&str] = &[
+    "explorer.exe",
+    "dwm.exe",
+    "winlogon.exe",
+    "csrss.exe",
+    "TextInputHost.exe",
+    "StartMenuExperienceHost.exe",
+    "SearchHost.exe",
+    "ShellExperienceHost.exe",
+    "ApplicationFrameHost.exe",
+    "LockApp.exe",
+    "SystemSettings.exe",
+];
+
+const IGNORED_CLASS: &[&str] = &[
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Progman",
+    "WorkerW",
+    "TaskListThumbnailWnd",
+    "ForegroundStaging",
+    "IME",
+    "MSCTFIME UI",
+    "tooltips_class32",
+    "SysShadow",
+];
+
+const AD_WORDS: &[&str] = &[
+    "广告", "推广", "活动", "福利", "优惠", "红包", "限时", "抽奖", "会员", "特权", "弹窗",
+    "资讯", "热点", "推荐", "立即", "领取", "下载", "安装", "升级",
+];
+
+/// 设置环境变量 `DEFILTER_TRACE=1` 时，把 hook 事件与判定过程打到 stderr，便于排查
+fn trace_enabled() -> bool {
+    static E: OnceLock<bool> = OnceLock::new();
+    *E.get_or_init(|| std::env::var("DEFILTER_TRACE").is_ok())
+}
+
+fn trace(msg: impl AsRef<str>) {
+    if trace_enabled() {
+        eprintln!("[trace {}] {}", now_str(), msg.as_ref());
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WinInfo {
+    pub hwnd: isize,
+    pub title: String,
+    pub class: String,
+    pub exe: String,
+    pub pid: u32,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub style: u32,
+    pub exstyle: u32,
+    pub has_owner: bool,
+    pub iconic: bool,
+    /// 启发式得分（自绘无边框/置顶/工具窗/角落小窗/广告词）
+    pub score: i32,
+}
+
+impl WinInfo {
+    pub fn size_label(&self) -> String {
+        format!("{}×{}", self.width, self.height)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LogItem {
+    pub ts: String,
+    pub hit: bool,
+    pub action: String,
+    pub reason: String,
+    pub info: WinInfo,
+}
+
+pub struct Shared {
+    pub cfg: RwLock<Config>,
+    pub tx: Sender<LogItem>,
+    pub hits: AtomicU64,
+    pub seen: AtomicU64,
+    /// 全局热键 Ctrl+Alt+P 的临时暂停（与配置里的总开关互相独立）
+    pub paused: AtomicBool,
+}
+
+impl Shared {
+    pub fn new(cfg: Config, tx: Sender<LogItem>) -> Self {
+        Self {
+            cfg: RwLock::new(cfg),
+            tx,
+            hits: AtomicU64::new(0),
+            seen: AtomicU64::new(0),
+            paused: AtomicBool::new(false),
+        }
+    }
+
+    pub fn config(&self) -> Config {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn set_config(&self, cfg: Config) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+}
+
+static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+
+pub fn shared() -> Option<&'static Arc<Shared>> {
+    SHARED.get()
+}
+
+fn seen_table() -> &'static Mutex<HashMap<isize, Instant>> {
+    static T: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn logged_once() -> &'static Mutex<HashMap<isize, Instant>> {
+    static T: OnceLock<Mutex<HashMap<isize, Instant>>> = OnceLock::new();
+    T.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn own_exe_name() -> &'static str {
+    static S: OnceLock<String> = OnceLock::new();
+    S.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .unwrap_or_default()
+    })
+}
+
+/// 启动监控：必须在有消息循环的线程上安装 hook（无 UI 派发则回调不会到达）
+pub fn start(shared: Arc<Shared>) -> bool {
+    if SHARED.set(shared).is_err() {
+        return false;
+    }
+    std::thread::Builder::new()
+        .name("defilter-hook".into())
+        .spawn(|| unsafe { hook_loop() })
+        .is_ok()
+}
+
+unsafe fn hook_loop() {
+    let hook: HWINEVENTHOOK = SetWinEventHook(
+        EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_SHOW,
+        std::ptr::null_mut(),
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    if hook.is_null() {
+        eprintln!("SetWinEventHook failed: {}", GetLastError());
+        return;
+    }
+    trace("SetWinEventHook installed");
+    // 全局热键：Ctrl+Alt+P 暂停/恢复；Ctrl+Alt+S 截屏选取弹窗
+    const HOTKEY_PAUSE: i32 = 0xB1;
+    const HOTKEY_SNIP: i32 = 0xB2;
+    let pause_ok = RegisterHotKey(
+        std::ptr::null_mut(),
+        HOTKEY_PAUSE,
+        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+        0x50, // 'P'
+    ) != 0;
+    if !pause_ok {
+        eprintln!("RegisterHotKey(Ctrl+Alt+P) failed: {}", GetLastError());
+    }
+    let snip_ok = RegisterHotKey(
+        std::ptr::null_mut(),
+        HOTKEY_SNIP,
+        MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+        0x53, // 'S'
+    ) != 0;
+    if !snip_ok {
+        eprintln!("RegisterHotKey(Ctrl+Alt+S) failed: {}", GetLastError());
+    }
+    // 托盘图标必须挂在本线程的消息循环上
+    if !crate::tray::start() {
+        eprintln!("system tray init failed");
+    }
+
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+        if msg.message == WM_HOTKEY {
+            match msg.wParam as i32 {
+                HOTKEY_PAUSE => {
+                    if let Some(s) = SHARED.get() {
+                        let now = !s.paused.load(Ordering::Relaxed);
+                        s.paused.store(now, Ordering::Relaxed);
+                    }
+                }
+                HOTKEY_SNIP => {
+                    crate::snip::launch();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_PAUSE);
+    UnregisterHotKey(std::ptr::null_mut(), HOTKEY_SNIP);
+    UnhookWinEvent(hook);
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event != EVENT_OBJECT_SHOW || id_object != 0 || id_child != 0 || hwnd.is_null() {
+        return;
+    }
+    let key = hwnd as isize;
+    trace(format!("EVENT_OBJECT_SHOW hwnd=#{key:x}"));
+    {
+        let table = seen_table();
+        let mut m = table.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = m.get(&key) {
+            if t.elapsed() < Duration::from_millis(1200) {
+                return;
+            }
+        }
+        m.insert(key, Instant::now());
+        if m.len() > 400 {
+            m.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+        }
+    }
+    // 延迟判定：不少广告窗先建窗、后写标题，立即读会拿到空标题
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(90));
+        process(key);
+    });
+}
+
+fn process(raw: isize) {
+    let Some(shared) = SHARED.get() else { return };
+    let hwnd: HWND = raw as HWND;
+    unsafe {
+        if IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
+            trace(format!("#{raw:x} gone/invisible, skip"));
+            return;
+        }
+        let Some(info) = inspect(hwnd) else { return };
+        trace(format!(
+            "#{raw:x} title={:?} class={} exe={} score={}",
+            info.title, info.class, info.exe, info.score
+        ));
+
+        if info.exe.eq_ignore_ascii_case(own_exe_name()) {
+            trace("  -> own process, skip");
+            return;
+        }
+        if IGNORED_EXE
+            .iter()
+            .any(|e| info.exe.eq_ignore_ascii_case(e))
+        {
+            trace("  -> ignored exe, skip");
+            return;
+        }
+        if IGNORED_CLASS.iter().any(|c| info.class == *c) {
+            trace("  -> ignored class, skip");
+            return;
+        }
+        if info.title.trim().is_empty() && info.class.is_empty() {
+            return;
+        }
+
+        let cfg = shared.config();
+        let learn = cfg.learn_mode;
+
+        if learn {
+            let mut m = logged_once().lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = match m.get(&info.hwnd) {
+                Some(t) => t.elapsed() > Duration::from_secs(60),
+                None => true,
+            };
+            if fresh {
+                m.insert(info.hwnd, Instant::now());
+                if m.len() > 800 {
+                    m.retain(|_, t| t.elapsed() < Duration::from_secs(300));
+                }
+                drop(m);
+                shared.seen.fetch_add(1, Ordering::Relaxed);
+                let _ = shared.tx.send(LogItem {
+                    ts: now_str(),
+                    hit: false,
+                    action: "记录".into(),
+                    reason: if info.score > 0 {
+                        format!("启发式评分 {}", info.score)
+                    } else {
+                        "新窗口".into()
+                    },
+                    info: info.clone(),
+                });
+            }
+        }
+
+        if !cfg.intercept_enabled || shared.paused.load(Ordering::Relaxed) {
+            trace("  -> intercept disabled/paused");
+            return;
+        }
+
+        // 1) 白名单优先
+        if cfg
+            .rules
+            .iter()
+            .any(|r| r.enabled && r.kind == RuleKind::White && r.matches(&info.title, &info.class, &info.exe))
+        {
+            return;
+        }
+
+        // 2) 黑名单规则
+        let mut hit: Option<(Action, String)> = None;
+        for r in cfg.rules.iter().filter(|r| r.enabled && r.kind == RuleKind::Black) {
+            if r.matches(&info.title, &info.class, &info.exe) {
+                let scope = r.scope.label();
+                hit = Some((r.action, format!("规则「{}」·{}", r.pattern, scope)));
+                break;
+            }
+        }
+
+        // 3) 启发式（默认关闭）
+        if hit.is_none() && cfg.heuristic && info.score >= cfg.heuristic_threshold {
+            if info.has_owner {
+                return;
+            }
+            hit = Some((Action::Hide, format!("启发式评分 {}", info.score)));
+        }
+
+        let Some((action, reason)) = hit else {
+            trace("  -> no rule matched");
+            return;
+        };
+
+        let ok = perform(action, hwnd, info.pid);
+        trace(format!("  -> HIT {reason} action={} ok={ok}", action.label()));
+        shared.hits.fetch_add(1, Ordering::Relaxed);
+        let _ = shared.tx.send(LogItem {
+            ts: now_str(),
+            hit: true,
+            action: if ok {
+                action.label().into()
+            } else {
+                format!("{}（未生效）", action.label())
+            },
+            reason,
+            info,
+        });
+    }
+}
+
+pub fn now_str() -> String {
+    chrono::Local::now().format("%H:%M:%S").to_string()
+}
+
+unsafe fn inspect(hwnd: HWND) -> Option<WinInfo> {
+    if IsWindow(hwnd) == 0 {
+        return None;
+    }
+    let mut tbuf = [0u16; 1024];
+    let tn = GetWindowTextW(hwnd, tbuf.as_mut_ptr(), tbuf.len() as i32);
+    let title = if tn > 0 {
+        String::from_utf16_lossy(&tbuf[..tn as usize])
+    } else {
+        String::new()
+    };
+
+    let mut cbuf = [0u16; 256];
+    let cn = GetClassNameW(hwnd, cbuf.as_mut_ptr(), cbuf.len() as i32);
+    let class = if cn > 0 {
+        String::from_utf16_lossy(&cbuf[..cn as usize])
+    } else {
+        String::new()
+    };
+
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let exe = exe_name(pid);
+
+    let mut rect: RECT = std::mem::zeroed();
+    GetWindowRect(hwnd, &mut rect);
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let exstyle = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let owner = GetWindow(hwnd, GW_OWNER);
+    let has_owner = !owner.is_null();
+    let iconic = IsIconic(hwnd) != 0;
+
+    let info = WinInfo {
+        hwnd: hwnd as isize,
+        title,
+        class,
+        exe,
+        pid,
+        x: rect.left,
+        y: rect.top,
+        width,
+        height,
+        style,
+        exstyle,
+        has_owner,
+        iconic,
+        score: 0,
+    };
+    let score = score_of(&info);
+    Some(WinInfo { score, ..info })
+}
+
+/// 供截图选择层复用：读取任意窗口的标题 / 类名 / 进程 / 位置。
+pub fn describe(raw: isize) -> Option<WinInfo> {
+    if raw == 0 {
+        return None;
+    }
+    unsafe { inspect(raw as HWND) }
+}
+
+/// 广告弹窗的特征打分：自绘无边框 + 置顶 + 工具窗 + 小面积 + 广告词
+fn score_of(info: &WinInfo) -> i32 {
+    let mut s = 0;
+    let popup_like = info.style & WS_POPUP != 0
+        && info.style & WS_THICKFRAME == 0
+        && info.style & WS_CAPTION == 0;
+    if popup_like && !info.has_owner {
+        s += 2;
+    }
+    if info.exstyle & WS_EX_TOOLWINDOW != 0 {
+        s += 1;
+    }
+    if info.exstyle & WS_EX_TOPMOST != 0 {
+        s += 1;
+    }
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        if info.width > 60
+            && info.height > 20
+            && info.width < sw * 3 / 5
+            && info.height < sh * 3 / 5
+        {
+            s += 1;
+        }
+    }
+    if AD_WORDS.iter().any(|w| info.title.contains(w)) {
+        s += 2;
+    }
+    let lc = info.class.to_lowercase();
+    if ["ad", "popup", "toast", "notify", "promo"]
+        .iter()
+        .any(|k| lc.contains(k))
+    {
+        s += 1;
+    }
+    s
+}
+
+unsafe fn exe_name(pid: u32) -> String {
+    if pid == 0 {
+        return String::new();
+    }
+    let h: HANDLE = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len);
+    CloseHandle(h);
+    if ok == 0 || len == 0 {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit('\\').next().unwrap_or(&full).to_string()
+}
+
+unsafe fn still_same(hwnd: HWND, pid: u32) -> bool {
+    if IsWindow(hwnd) == 0 {
+        return false;
+    }
+    let mut p = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut p);
+    p == pid
+}
+
+/// 执行拦截动作。返回是否成功。Close 会在 150ms 后复查，未退出则强制隐藏。
+pub fn perform(action: Action, hwnd: HWND, pid: u32) -> bool {
+    unsafe {
+        if !still_same(hwnd, pid) {
+            return false;
+        }
+        match action {
+            Action::Hide => {
+                ShowWindow(hwnd, SW_HIDE);
+                IsWindowVisible(hwnd) == 0
+            }
+            Action::Minimize => {
+                ShowWindow(hwnd, SW_MINIMIZE);
+                IsIconic(hwnd) != 0
+            }
+            Action::Offscreen => {
+                SetWindowPos(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    -32000,
+                    -32000,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                ) != 0
+            }
+            Action::Close => {
+                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                std::thread::sleep(Duration::from_millis(150));
+                if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && still_same(hwnd, pid) {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
+                IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0
+            }
+        }
+    }
+}
+
+/// UI 按钮用：异步执行，避免阻塞界面
+pub fn perform_async(info: &WinInfo, action: Action) {
+    perform_async_with(info, action, "手动执行");
+}
+
+/// 同 `perform_async`，可自定义写入日志的原因（截图选取等场景用）
+pub fn perform_async_with(info: &WinInfo, action: Action, reason: &str) {
+    let raw = info.hwnd;
+    let pid = info.pid;
+    let reason = reason.to_string();
+    let item = LogItem {
+        ts: now_str(),
+        hit: true,
+        action: action.label().into(),
+        reason,
+        info: info.clone(),
+    };
+    std::thread::spawn(move || {
+        let hwnd: HWND = raw as HWND;
+        let ok = perform(action, hwnd, pid);
+        if let Some(s) = shared() {
+            let _ = s.tx.send(LogItem {
+                action: if ok {
+                    item.action
+                } else {
+                    format!("{}（未生效）", item.action)
+                },
+                ..item
+            });
+            s.hits.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+}
+
+pub fn top_windows() -> Vec<WinInfo> {
+    let mut v: Vec<WinInfo> = Vec::new();
+    unsafe {
+        EnumWindows(Some(enum_proc), &mut v as *mut _ as LPARAM);
+    }
+    v.sort_by(|a, b| {
+        a.exe
+            .to_lowercase()
+            .cmp(&b.exe.to_lowercase())
+            .then(a.title.cmp(&b.title))
+    });
+    v
+}
+
+unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let v = &mut *(lparam as *mut Vec<WinInfo>);
+    if IsWindowVisible(hwnd) != 0 {
+        if let Some(info) = inspect(hwnd) {
+            if !info.title.trim().is_empty() && !info.iconic {
+                v.push(info);
+            }
+        }
+    }
+    TRUE
+}
+
+#[allow(dead_code)]
+pub fn title_length(hwnd: HWND) -> i32 {
+    unsafe { GetWindowTextLengthW(hwnd) }
+}
+
+// ---------- 自身窗口置顶（截屏确认卡片在置顶弹窗之上） ----------
+
+struct OwnCtx {
+    pid: u32,
+    out: HWND,
+}
+
+    unsafe extern "system" fn own_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let ctx = &mut *(lparam as *mut OwnCtx);
+    if !ctx.out.is_null() {
+        return TRUE;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != ctx.pid {
+        return TRUE;
+    }
+    if GetWindowTextLengthW(hwnd) <= 0 {
+        return TRUE;
+    }
+    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    // 必须是完整的标题栏 + 系统菜单：IME / MSCTFIME 之类的辅助窗口只有 WS_BORDER，会被误认
+    if style & WS_CAPTION != WS_CAPTION || style & WS_SYSMENU == 0 {
+        return TRUE;
+    }
+    ctx.out = hwnd;
+    FALSE
+}
+
+/// 窗口属性标记：第二个实例（用户再次双击 exe）靠它跨进程找到已在运行的主窗口
+const MAIN_PROP: &str = "DeFilter.MainWindow";
+
+/// 首帧调用一次：给主窗口打上标记
+pub fn mark_main_window() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetPropW(hwnd, wide_z(MAIN_PROP).as_ptr(), 1 as *mut std::ffi::c_void);
+    }
+}
+
+unsafe extern "system" fn marked_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let out = &mut *(lparam as *mut HWND);
+    if !GetPropW(hwnd, wide_z(MAIN_PROP).as_ptr()).is_null() {
+        *out = hwnd;
+        return FALSE;
+    }
+    TRUE
+}
+
+/// 按标记找主窗口（本进程或另一个实例的都行），找不到再退回本进程枚举
+pub(crate) fn find_main_window() -> HWND {
+    let mut out: HWND = std::ptr::null_mut();
+    unsafe {
+        EnumWindows(Some(marked_proc), &mut out as *mut _ as LPARAM);
+    }
+    if out.is_null() {
+        out = own_main_window();
+    }
+    out
+}
+
+/// 找到本进程的主窗口（有标题栏、有标题；隐藏到托盘后同样能找到）
+pub(crate) fn own_main_window() -> HWND {
+    let mut ctx = OwnCtx {
+        pid: unsafe { GetCurrentProcessId() },
+        out: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(own_proc), &mut ctx as *mut _ as LPARAM);
+    }
+    ctx.out
+}
+
+/// 截屏确认卡片出现时把主窗口临时提到最上层，避免被选中的置顶弹窗挡住。
+pub fn raise_main_window() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// 卡片关闭后撤销临时置顶，恢复普通窗口层级。
+pub fn drop_main_window_topmost() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+// ---------- 开机自启（HKCU\...\Run + --silent，静默起监控与托盘） ----------
+
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ,
+};
+
+const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_VALUE: &str = "DeFilter";
+/// 任务管理器「启动」页对 Run 项的启用/禁用状态（REG_BINARY，首字节 0x02 = 启用）
+const APPROVED_KEY: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+/// 开机自启时附带该参数：只起监控线程与托盘图标，主窗口创建后保持隐藏
+pub const SILENT_ARG: &str = "--silent";
+
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 期望写进注册表的命令行：`"C:\...\defilter.exe" --silent`
+fn autostart_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\" {SILENT_ARG}", exe.display()))
+}
+
+/// REG_SZ 数据需带结尾 \0（UTF-16LE）
+fn write_run_value(cmd: &str) -> bool {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide_z(RUN_KEY);
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_SET_VALUE | KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
+            return false;
+        }
+        let name = wide_z(RUN_VALUE);
+        let mut data: Vec<u8> = Vec::with_capacity(cmd.len() * 2 + 2);
+        for unit in cmd.encode_utf16().chain(std::iter::once(0u16)) {
+            data.extend_from_slice(&unit.to_le_bytes());
+        }
+        let ok = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr(), data.len() as u32) == 0;
+        RegCloseKey(key);
+        ok
+    }
+}
+
+/// 读回 Run 项的原始命令行（去掉结尾 NUL）
+fn read_run_value() -> Option<String> {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide_z(RUN_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return None;
+        }
+        let name = wide_z(RUN_VALUE);
+        let mut ty: u32 = 0;
+        let mut size: u32 = 0;
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            std::ptr::null_mut(),
+            &mut size,
+        );
+        if rc != 0 || size < 2 {
+            RegCloseKey(key);
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize + 2];
+        let mut len = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        RegCloseKey(key);
+        if rc != 0 {
+            return None;
+        }
+        let units: Vec<u16> = buf[..len as usize]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    }
+}
+
+/// 任务管理器里被关掉了：Run 项还在，但 StartupApproved 记了禁用
+fn startup_approved_disabled() -> bool {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide_z(APPROVED_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let name = wide_z(RUN_VALUE);
+        let mut ty: u32 = 0;
+        let mut buf = [0u8; 32];
+        let mut len = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        RegCloseKey(key);
+        // 没有条目 = 默认启用；首字节 0x02 = 启用，0x03 / 0x06 = 被禁用
+        rc == 0 && len > 0 && buf[0] != 0x02
+    }
+}
+
+/// 打开自启时顺手清掉任务管理器的禁用标记（不存在即视为启用）
+fn clear_startup_approved() {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide_z(APPROVED_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return;
+        }
+        let name = wide_z(RUN_VALUE);
+        RegDeleteValueW(key, name.as_ptr());
+        RegCloseKey(key);
+    }
+}
+
+pub fn set_autostart(enable: bool) -> bool {
+    if enable {
+        let Some(cmd) = autostart_command() else {
+            return false;
+        };
+        if !write_run_value(&cmd) {
+            return false;
+        }
+        clear_startup_approved();
+        true
+    } else {
+        unsafe {
+            let mut key: HKEY = std::ptr::null_mut();
+            let sub = wide_z(RUN_KEY);
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                sub.as_ptr(),
+                0,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                &mut key,
+            ) != 0
+            {
+                return false;
+            }
+            let name = wide_z(RUN_VALUE);
+            let ok = RegDeleteValueW(key, name.as_ptr()) == 0;
+            RegCloseKey(key);
+            ok
+        }
+    }
+}
+
+// ---------- 系统主题（深浅色） ----------
+
+/// 读取 Windows 应用深浅色偏好：AppsUseLightTheme = 0 表示深色
+pub fn system_prefers_dark() -> bool {
+    unsafe {
+        let sub = wide_z("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let mut key: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let name = wide_z("AppsUseLightTheme");
+        let mut data: u32 = 1;
+        let mut size: u32 = 4;
+        let mut ty: u32 = 0;
+        let rc = RegQueryValueExW(
+            key,
+            name.as_ptr(),
+            std::ptr::null(),
+            &mut ty,
+            &mut data as *mut u32 as *mut u8,
+            &mut size,
+        );
+        RegCloseKey(key);
+        rc == 0 && data == 0
+    }
+}
+
+pub fn autostart_enabled() -> bool {
+    read_run_value().is_some() && !startup_approved_disabled()
+}
+
+/// 旧版本写进 Run 的命令行不带 `--silent`（或 exe 已被挪走），开机会弹主窗口。
+/// 启动时静默改写一次，已开启自启的用户不需要手动去设置里关掉再打开。
+pub fn migrate_autostart() {
+    let Some(current) = read_run_value() else {
+        return;
+    };
+    let Some(want) = autostart_command() else {
+        return;
+    };
+    if !current.eq_ignore_ascii_case(&want) {
+        write_run_value(&want);
+    }
+}
