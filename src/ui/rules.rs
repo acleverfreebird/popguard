@@ -67,7 +67,11 @@ pub fn RulesPage() -> Element {
     let enabled_n = rules.iter().filter(|r| r.enabled).count();
     let black_n = rules.iter().filter(|r| r.kind == RuleKind::Black).count();
     let white_n = total - black_n;
-    let pct = if total > 0 { enabled_n * 100 / total } else { 0 };
+    let pct = if total > 0 {
+        enabled_n * 100 / total
+    } else {
+        0
+    };
     let pct_note = format!("{pct}% 生效");
     let mut cards: Vec<Element> = Vec::new();
     cards.push(widgets::stat(
@@ -75,7 +79,11 @@ pub fn RulesPage() -> Element {
         &total.to_string(),
         ("", "全部已安装规则"),
     ));
-    cards.push(widgets::stat("已启用", &enabled_n.to_string(), ("ok", &pct_note)));
+    cards.push(widgets::stat(
+        "已启用",
+        &enabled_n.to_string(),
+        ("ok", &pct_note),
+    ));
     cards.push(widgets::stat(
         "拦截规则",
         &black_n.to_string(),
@@ -205,12 +213,9 @@ pub fn RulesPage() -> Element {
         }
     };
 
-    let search = widgets::search_input(
-        &s.rule_filter(),
-        "搜索规则",
-        "180px",
-        move |e| s.rule_filter.put(e.value()),
-    );
+    let search = widgets::search_input(&s.rule_filter(), "搜索规则", "180px", move |e| {
+        s.rule_filter.put(e.value())
+    });
 
     rsx! {
         {overview}

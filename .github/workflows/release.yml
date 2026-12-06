@@ -1,0 +1,145 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "要发布的标签（如 v0.3.0）；留空则只构建不上传 Release"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RCEDIT_URL: https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe
+
+jobs:
+  installer:
+    name: 构建安装包并发布
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: popguard-release
+
+      - name: 读取版本并校验标签
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then echo "无法从 Cargo.toml 读取版本"; exit 1; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "版本：$version"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            if [ "${GITHUB_REF_NAME}" != "v$version" ]; then
+              echo "标签 ${GITHUB_REF_NAME} 与 Cargo.toml 版本 v$version 不一致"
+              exit 1
+            fi
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - name: 写入图标与版本信息
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Invoke-WebRequest -Uri $env:RCEDIT_URL -OutFile rcedit.exe -UseBasicParsing
+          $exe = "target\release\popguard.exe"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $v4 = if ($ver.Split('.').Length -ge 4) { $ver } else { "$ver.0" }
+          & .\rcedit.exe $exe `
+            --set-icon "installer\popguard.ico" `
+            --set-file-version $v4 `
+            --set-product-version $v4 `
+            --set-version-string "ProductName" "PopGuard" `
+            --set-version-string "FileDescription" "PopGuard 弹窗守卫" `
+            --set-version-string "CompanyName" "PopGuard" `
+            --set-version-string "LegalCopyright" "PopGuard"
+          if ($LASTEXITCODE -ne 0) { throw "rcedit 失败：$LASTEXITCODE" }
+          (Get-Item $exe).VersionInfo | Select-Object FileVersion, ProductVersion, ProductName | Format-List
+
+      - name: 安装 Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          choco install innosetup --no-progress -y
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "未找到 ISCC.exe" }
+          "ISCC=$iscc" | Out-File -Append $env:GITHUB_ENV
+
+      - name: 编译安装包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.version }}"
+          $args = @("/DAppVersion=$ver", "installer\popguard.iss")
+          $zh = "C:\Program Files (x86)\Inno Setup 6\Languages\Unofficial\ChineseSimplified.isl"
+          if (Test-Path $zh) { $args = @("/DWithZh=1") + $args }
+          & $env:ISCC @args
+          if ($LASTEXITCODE -ne 0) { throw "ISCC 编译失败：$LASTEXITCODE" }
+          # 顺带产出一份免安装的绿色版，和安装包一起发布
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target\release\popguard.exe" "dist\PopGuard-$ver-portable.exe" -Force
+          Get-ChildItem dist | Format-Table Name, Length
+
+      - name: 校验安装包
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Get-ChildItem "dist\PopGuard-Setup-*-x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "没有生成安装包" }
+          if ($setup.Length -lt 1MB) { throw "安装包异常：$($setup.Length) 字节" }
+          # 静默安装到临时目录并核对文件，确认安装包真的能装
+          $dir = Join-Path $env:RUNNER_TEMP "pg-install"
+          $p = Start-Process -FilePath $setup.FullName -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=`"$dir`"") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "静默安装失败：$($p.ExitCode)" }
+          $installed = Join-Path $dir "popguard.exe"
+          if (-not (Test-Path $installed)) { throw "安装后缺少 popguard.exe" }
+          "已安装：{0}（{1:N0} 字节）" -f $installed, (Get-Item $installed).Length
+          $uninst = Join-Path $dir "unins000.exe"
+          if (Test-Path $uninst) { Start-Process $uninst -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait }
+          Write-Host ("安装包 = {0}（{1:N0} 字节）" -f $setup.Name, $setup.Length)
+
+      - name: 上传安装包产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: PopGuard-Setup-${{ steps.ver.outputs.version }}
+          path: |
+            dist/PopGuard-Setup-*-x64.exe
+            dist/PopGuard-*-portable.exe
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: 发布到 GitHub Release
+        if: steps.ver.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ steps.ver.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/PopGuard-Setup-*-x64.exe dist/PopGuard-*-portable.exe --clobber
+            echo "已追加到既有 Release $tag"
+          else
+            gh release create "$tag" dist/PopGuard-Setup-*-x64.exe dist/PopGuard-*-portable.exe \
+              --title "PopGuard ${tag#v}" \
+              --notes "PopGuard ${tag#v}：Windows 桌面弹窗拦截器。安装包装到当前用户目录，不需要管理员权限，支持静默安装（/VERYSILENT）；另附免安装绿色版。" \
+              --verify-tag
+          fi

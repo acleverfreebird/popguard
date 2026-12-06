@@ -1,5 +1,5 @@
 ﻿# 单页截图：python tools/shot_tab.ps1 -Tab settings -Theme dark
-param([string]$Tab = 'settings', [string]$Theme = 'dark', [string]$Exe = 'E:\de-fillter\defilter.exe')
+param([string]$Tab = 'settings', [string]$Theme = 'dark', [string]$Exe = 'E:\de-fillter\popguard.exe')
 
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -18,8 +18,8 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $tmp = "$out\page_config.json"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 [IO.File]::WriteAllText($tmp, ('{"theme":"' + $Theme + '","intercept_enabled":true,"learn_mode":false}'), $utf8)
-$env:DEFILTER_CONFIG = $tmp
-$env:DEFILTER_TAB = $Tab
+$env:POPGUARD_CONFIG = $tmp
+$env:POPGUARD_TAB = $Tab
 
 $app = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Milliseconds 3500

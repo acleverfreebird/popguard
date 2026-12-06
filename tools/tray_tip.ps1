@@ -1,7 +1,7 @@
 # Tray tooltip check via UI Automation (ASCII only).
 # Explorer exposes each notification-area button with Name == tooltip text.
-param([string]$Exe = 'E:\de-fillter\defilter.exe')
-Get-Process defilter -ErrorAction SilentlyContinue | Stop-Process -Force
+param([string]$Exe = 'E:\de-fillter\popguard.exe')
+Get-Process popguard -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -14,6 +14,6 @@ if ($null -eq $bar) { "taskbar not found"; Stop-Process -Id $p.Id -Force; exit 1
 $all = $bar.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
 foreach ($e in $all) {
   $n = $e.Current.Name
-  if ($n -like '*DeFilter*') { "tray button: name='$n' class=$($e.Current.ClassName) type=$($e.Current.ControlType.ProgrammaticName)" }
+  if ($n -like '*PopGuard*') { "tray button: name='$n' class=$($e.Current.ClassName) type=$($e.Current.ControlType.ProgrammaticName)" }
 }
 Stop-Process -Id $p.Id -Force

@@ -1,4 +1,4 @@
-"""端到端验证：创建一个标题含「广告弹窗」的假弹窗，看 DeFilter 是否把它关掉。
+"""端到端验证：创建一个标题含「广告弹窗」的假弹窗，看 PopGuard 是否把它关掉。
 
 用法: python tools/popup_test.py [title]
 """

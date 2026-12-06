@@ -667,19 +667,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
-name = "defilter"
-version = "0.2.0"
-dependencies = [
- "base64",
- "chrono",
- "dioxus",
- "png 0.17.16",
- "serde",
- "serde_json",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3212,6 +3199,19 @@ name = "pollster"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
+
+[[package]]
+name = "popguard"
+version = "0.3.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "dioxus",
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "potential_utf"

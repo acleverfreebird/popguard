@@ -30,14 +30,14 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows,
-    GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW, PostQuitMessage,
-    RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    HWND_TOPMOST, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow,
+    TranslateMessage, HWND_TOPMOST, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ---------- 对外数据 ----------
@@ -92,7 +92,7 @@ pub fn launch() -> bool {
     }
     wake();
     let spawned = std::thread::Builder::new()
-        .name("defilter-snip".into())
+        .name("popguard-snip".into())
         .spawn(|| {
             let outcome = run();
             RUNNING.store(false, Ordering::SeqCst);
@@ -359,7 +359,7 @@ unsafe fn with_overlay() -> Outcome {
         b_white,
     };
 
-    let class = wide("DeFilterSnipOverlay");
+    let class = wide("PopGuardSnipOverlay");
     let inst = GetModuleHandleW(std::ptr::null());
     let mut wc: WNDCLASSW = zeroed();
     // 不设 CS_HREDRAW | CS_VREDRAW：本窗口尺寸恒定，保留它们只会让
@@ -372,7 +372,7 @@ unsafe fn with_overlay() -> Outcome {
     wc.lpszClassName = class.as_ptr();
     RegisterClassW(&wc);
 
-    let title = wide("DeFilter 截屏选择");
+    let title = wide("PopGuard 截屏选择");
     let hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         class.as_ptr(),
@@ -444,11 +444,35 @@ unsafe fn with_overlay() -> Outcome {
 unsafe fn make_objects() -> (HFONT, HFONT, HBRUSH, HBRUSH, HBRUSH) {
     let face = wide("Microsoft YaHei UI");
     let f_title = CreateFontW(
-        -15, 0, 0, 0, FW_SEMIBOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 5, 0,
+        -15,
+        0,
+        0,
+        0,
+        FW_SEMIBOLD as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        5,
+        0,
         face.as_ptr(),
     );
     let f_meta = CreateFontW(
-        -12, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, 5, 0,
+        -12,
+        0,
+        0,
+        0,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        0,
+        0,
+        5,
+        0,
         face.as_ptr(),
     );
     (
@@ -1247,7 +1271,7 @@ unsafe fn size_tag(hdc: HDC, st: &State, r: &RECT) {
 
 unsafe fn hint_bar(hdc: HDC, st: &State) {
     // 左上角品牌
-    let brand = "DeFilter · 截屏选择";
+    let brand = "PopGuard · 截屏选择";
     let (bw, bh) = measure(hdc, st.f_meta, brand);
     let w = bw + 30;
     let h = bh + 12;
@@ -1346,7 +1370,7 @@ unsafe fn find_main_window() -> HWND {
         let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
         if n > 0 {
             let t = String::from_utf16_lossy(&buf[..n as usize]);
-            if t.contains("DeFilter") {
+            if t.contains("PopGuard") {
                 ctx.found = hwnd;
                 return FALSE;
             }

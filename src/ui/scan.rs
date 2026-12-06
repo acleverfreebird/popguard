@@ -45,8 +45,16 @@ pub fn ScanPage() -> Element {
         &total.to_string(),
         ("", "顶层窗口"),
     ));
-    cards.push(widgets::stat("可疑窗口", &suspect_n.to_string(), ("danger", &thr_note)));
-    cards.push(widgets::stat("生效规则", &rule_n.to_string(), ("", "已启用")));
+    cards.push(widgets::stat(
+        "可疑窗口",
+        &suspect_n.to_string(),
+        ("danger", &thr_note),
+    ));
+    cards.push(widgets::stat(
+        "生效规则",
+        &rule_n.to_string(),
+        ("", "已启用"),
+    ));
     cards.push(widgets::stat(
         "累计拦截",
         &hits_total.to_string(),
@@ -84,12 +92,17 @@ pub fn ScanPage() -> Element {
     };
 
     let mut actions: Vec<Element> = Vec::new();
-    actions.push(widgets::text_btn("刷新", "", "重新枚举当前桌面上所有可见的顶层窗口", move |_| {
-        let list = win::top_windows();
-        let n = list.len();
-        s.scan.put(list);
-        s.notify(format!("已扫描到 {n} 个可见窗口"));
-    }));
+    actions.push(widgets::text_btn(
+        "刷新",
+        "",
+        "重新枚举当前桌面上所有可见的顶层窗口",
+        move |_| {
+            let list = win::top_windows();
+            let n = list.len();
+            s.scan.put(list);
+            s.notify(format!("已扫描到 {n} 个可见窗口"));
+        },
+    ));
     actions.push(widgets::search_input(
         &s.scan_filter(),
         "过滤：标题 / 类名 / 进程",

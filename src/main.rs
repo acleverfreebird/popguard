@@ -1,5 +1,5 @@
 // 始终以 Windows 子系统方式构建：任何启动路径（含开机自启）都不会弹控制台窗口。
-// 需要看 DEFILTER_TRACE 输出时用 `defilter.exe --console` 临时挂一个控制台。
+// 需要看 POPGUARD_TRACE 输出时用 `popguard.exe --console` 临时挂一个控制台。
 #![windows_subsystem = "windows"]
 
 mod config;
@@ -54,7 +54,7 @@ fn attach_console() {
 
 fn already_running() -> bool {
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = wide("Local\\DeFilter_Singleton_v1");
+    let name = wide("Local\\PopGuard_Singleton_v1");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() {
@@ -92,7 +92,9 @@ fn main() {
         eprintln!("窗口监控线程启动失败");
     }
 
-    // 关闭窗口的行为跟随配置：收进托盘 = 隐藏，直接退出 = 关闭
+    // 关闭键的实际处理在 win.rs 的主窗口子类里（WM_CLOSE → 隐藏窗口 → 按配置决定收进托盘
+    // 还是退出）。这里的 close_behaviour 只是兜底：万一子类化没装上（comctl32 不可用），
+    // 仍然按配置走 Dioxus 自带的「关闭 = 隐藏 / 关闭」。
     let close_behaviour = if cfg.close_to_tray {
         WindowCloseBehaviour::WindowHides
     } else {
@@ -112,7 +114,7 @@ fn main() {
     let window = WindowBuilder::new()
         .with_inner_size(LogicalSize::new(1000.0, 660.0))
         .with_min_inner_size(LogicalSize::new(760.0, 520.0))
-        .with_title("DeFilter")
+        .with_title("PopGuard")
         .with_visible(!silent)
         .with_focused(!silent);
 

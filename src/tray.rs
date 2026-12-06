@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, HWND, LPARAM, LRESULT, POINT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -16,9 +18,9 @@ use windows_sys::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, HICON, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, FindWindowW, GetCursorPos, ICONINFO, MF_SEPARATOR, MF_STRING, PostMessageW,
-    RegisterClassExW, SetForegroundWindow, ShowWindow, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, FindWindowW, GetCursorPos, PostMessageW, RegisterClassExW, SetForegroundWindow,
+    ShowWindow, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
@@ -27,7 +29,7 @@ use crate::ui::icon::{app_icon, paused_icon, IconImage};
 const WM_TRAY: u32 = WM_APP + 1;
 /// 另一个实例请求把主窗口叫出来（跨进程 PostMessage）
 const WM_TRAY_SHOW: u32 = WM_APP + 2;
-const TRAY_CLASS: &str = "DeFilterTrayWindow";
+const TRAY_CLASS: &str = "PopGuardTrayWindow";
 const TRAY_ID: u32 = 1;
 const MENU_SHOW: usize = 1;
 const MENU_TOGGLE: usize = 2;
@@ -56,7 +58,12 @@ fn wide_z(s: &str) -> Vec<u16> {
 
 fn copy_wide(dst: &mut [u16], s: &str) {
     let n = dst.len() - 1;
-    for (i, u) in s.encode_utf16().take(n).chain(std::iter::once(0)).enumerate() {
+    for (i, u) in s
+        .encode_utf16()
+        .take(n)
+        .chain(std::iter::once(0))
+        .enumerate()
+    {
         dst[i] = u;
     }
 }
@@ -78,6 +85,22 @@ pub fn drain() -> Vec<TrayCmd> {
 /// UI 确认已开始退出，取消托盘侧的兜底强退
 pub fn exit_acked() {
     EXIT_ACKED.store(true, Ordering::Relaxed);
+}
+
+/// 请求正常退出：UI 线程下一帧存盘并退出；1.5 秒内没响应则由后台线程兜底强退。
+///
+/// 托盘菜单「退出」和「关闭即退出」配置下的关闭键都走这里——两条路径都在非 UI 线程上，
+/// 不能直接 `process::exit`（会丢掉 500ms 内的配置改动），所以要排队交给 UI 线程。
+pub fn request_exit() {
+    EXIT_ACKED.store(false, Ordering::Relaxed);
+    push(TrayCmd::Exit);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        if !EXIT_ACKED.load(Ordering::Relaxed) {
+            remove();
+            std::process::exit(0);
+        }
+    });
 }
 
 /// 由监控线程调用：创建托盘窗口并添加图标。失败只影响托盘，不影响拦截。
@@ -154,7 +177,10 @@ unsafe fn add_icon() -> bool {
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = TRAY_ICON.load(Ordering::Relaxed) as HICON;
-    { let t = tip_now(); copy_wide(&mut nid.szTip, &t); }
+    {
+        let t = tip_now();
+        copy_wide(&mut nid.szTip, &t);
+    }
     Shell_NotifyIconW(NIM_ADD, &nid) != 0
 }
 
@@ -173,9 +199,9 @@ unsafe fn remove_icon() {
 /// 当前悬停提示（暂停状态会变）
 fn tip_now() -> String {
     if PAUSED.load(Ordering::Relaxed) {
-        "DeFilter · 已暂停".into()
+        "PopGuard · 已暂停".into()
     } else {
-        "DeFilter · 正在运行".into()
+        "PopGuard · 正在运行".into()
     }
 }
 
@@ -184,15 +210,17 @@ fn tip_now() -> String {
 /// 以可执行文件路径 + UID 识别。返回 true 表示本次修改了偏好（需重注册图标才生效）。
 fn promote() -> bool {
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ,
-        KEY_SET_VALUE, REG_DWORD, REG_SZ,
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
     };
 
     /// 读 REG_SZ → String（去掉结尾 NUL）
     fn sz(root: HKEY, sub: &[u16], value: &[u16]) -> Option<String> {
         let b = unsafe { raw(root, sub, value, REG_SZ as u32)? };
-        let u: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        let u: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
         let end = u.iter().position(|&c| c == 0).unwrap_or(u.len());
         Some(String::from_utf16_lossy(&u[..end]))
     }
@@ -204,12 +232,7 @@ fn promote() -> bool {
         }
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
-    unsafe fn raw(
-        root: HKEY,
-        sub: &[u16],
-        value: &[u16],
-        want: u32,
-    ) -> Option<Vec<u8>> {
+    unsafe fn raw(root: HKEY, sub: &[u16], value: &[u16], want: u32) -> Option<Vec<u8>> {
         let mut key = std::ptr::null_mut();
         if RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != ERROR_SUCCESS {
             return None;
@@ -217,7 +240,14 @@ fn promote() -> bool {
         let mut ty = 0u32;
         let mut buf = vec![0u8; 1024];
         let mut len = buf.len() as u32;
-        let st = RegQueryValueExW(key, value.as_ptr(), std::ptr::null_mut(), &mut ty, buf.as_mut_ptr(), &mut len);
+        let st = RegQueryValueExW(
+            key,
+            value.as_ptr(),
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
         RegCloseKey(key);
         if st != ERROR_SUCCESS || (ty & 0xffff) != want {
             return None;
@@ -230,7 +260,14 @@ fn promote() -> bool {
         if RegOpenKeyExW(root, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) != ERROR_SUCCESS {
             return false;
         }
-        let st = RegSetValueExW(key, value.as_ptr(), 0, REG_DWORD, &v as *const u32 as *const u8, 4);
+        let st = RegSetValueExW(
+            key,
+            value.as_ptr(),
+            0,
+            REG_DWORD,
+            &v as *const u32 as *const u8,
+            4,
+        );
         RegCloseKey(key);
         st == ERROR_SUCCESS
     }
@@ -248,15 +285,22 @@ fn promote() -> bool {
     let mut changed = false;
     unsafe {
         let mut root = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, base.as_ptr(), 0, KEY_READ, &mut root) != ERROR_SUCCESS {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, base.as_ptr(), 0, KEY_READ, &mut root) != ERROR_SUCCESS
+        {
             return false;
         }
         for idx in 0..2048u32 {
             let mut name = [0u16; 64];
             let mut len = name.len() as u32;
             let st = RegEnumKeyExW(
-                root, idx, name.as_mut_ptr(), &mut len,
-                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+                root,
+                idx,
+                name.as_mut_ptr(),
+                &mut len,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
             );
             if st == ERROR_NO_MORE_ITEMS {
                 break;
@@ -266,9 +310,11 @@ fn promote() -> bool {
             }
             let sub = &name[..len as usize];
             let is_ours = dw(root, sub, &uid_val) == Some(TRAY_ID)
-                && sz(root, sub, &name_val).map(|p| p.to_lowercase()).map_or(false, |p| {
-                    p == exe || p.ends_with(&format!("\\{}", file)) || p.ends_with(&file)
-                });
+                && sz(root, sub, &name_val)
+                    .map(|p| p.to_lowercase())
+                    .map_or(false, |p| {
+                        p == exe || p.ends_with(&format!("\\{}", file)) || p.ends_with(&file)
+                    });
             if !is_ours {
                 continue;
             }
@@ -315,7 +361,7 @@ fn modify(f: impl FnOnce(&mut NOTIFYICONDATAW)) {
     }
 }
 
-/// 更新悬停提示，例如「DeFilter · 正在运行 · 已拦截 12 次」
+/// 更新悬停提示，例如「PopGuard · 正在运行 · 已拦截 12 次」
 pub fn set_tip(text: &str) {
     modify(|nid| {
         nid.uFlags = NIF_TIP;
@@ -419,7 +465,12 @@ fn make_icon(img: &IconImage) -> HICON {
     }
 }
 
-unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+unsafe extern "system" fn tray_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_TRAY_SHOW => {
             show_main();
@@ -447,12 +498,21 @@ unsafe fn popup_menu(hwnd: HWND) {
         return;
     }
     let running = is_running();
-    let toggle_label = if running { "暂停拦截" } else { "恢复拦截" };
+    let toggle_label = if running {
+        "暂停拦截"
+    } else {
+        "恢复拦截"
+    };
     AppendMenuW(menu, MF_STRING, MENU_SHOW, wide_z("打开主界面").as_ptr());
     AppendMenuW(menu, MF_STRING, MENU_TOGGLE, wide_z(toggle_label).as_ptr());
-    AppendMenuW(menu, MF_STRING, MENU_SNIP, wide_z("截屏选窗  Ctrl+Alt+S").as_ptr());
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_SNIP,
+        wide_z("截屏选窗  Ctrl+Alt+S").as_ptr(),
+    );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-    AppendMenuW(menu, MF_STRING, MENU_EXIT, wide_z("退出 DeFilter").as_ptr());
+    AppendMenuW(menu, MF_STRING, MENU_EXIT, wide_z("退出 PopGuard").as_ptr());
 
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -483,15 +543,7 @@ unsafe fn popup_menu(hwnd: HWND) {
             // 先把主窗口叫醒，UI 线程下一帧取到 Exit 后走正常退出流程（保存配置、移除托盘）；
             // 若 1.5 秒内 UI 没有响应（例如被卡住），由托盘线程兜底强退
             show_main();
-            EXIT_ACKED.store(false, Ordering::Relaxed);
-            push(TrayCmd::Exit);
-            std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
-                if !EXIT_ACKED.load(Ordering::Relaxed) {
-                    remove();
-                    std::process::exit(0);
-                }
-            });
+            request_exit();
         }
         _ => {}
     }

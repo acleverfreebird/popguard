@@ -6,7 +6,9 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::DataExchange::{
@@ -21,15 +23,16 @@ use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWI
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetPropW, GetSystemMetrics, GetWindow,
-    GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    HICON, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW, SetPropW,
-    SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
-    HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, WM_CLOSE,
-    WM_HOTKEY, WM_SETICON, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
-    WS_THICKFRAME,
+    DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetPropW, GetSystemMetrics,
+    GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW,
+    SetForegroundWindow, SetPropW, SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE,
+    GWL_STYLE, GW_OWNER, HICON, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
+    SW_RESTORE, WM_CLOSE, WM_HOTKEY, WM_SETICON, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
 use crate::config::{Action, Config, RuleKind};
@@ -67,14 +70,19 @@ const IGNORED_CLASS: &[&str] = &[
 ];
 
 const AD_WORDS: &[&str] = &[
-    "广告", "推广", "活动", "福利", "优惠", "红包", "限时", "抽奖", "会员", "特权", "弹窗",
-    "资讯", "热点", "推荐", "立即", "领取", "下载", "安装", "升级",
+    "广告", "推广", "活动", "福利", "优惠", "红包", "限时", "抽奖", "会员", "特权", "弹窗", "资讯",
+    "热点", "推荐", "立即", "领取", "下载", "安装", "升级",
 ];
 
-/// 设置环境变量 `DEFILTER_TRACE=1` 时，把 hook 事件与判定过程打到 stderr，便于排查
+/// 设置环境变量 `POPGUARD_TRACE=1` 时，把 hook 事件与判定过程打到 stderr，便于排查
+/// （旧名 `DEFILTER_TRACE` 仍然生效）
 fn trace_enabled() -> bool {
     static E: OnceLock<bool> = OnceLock::new();
-    *E.get_or_init(|| std::env::var("DEFILTER_TRACE").is_ok())
+    *E.get_or_init(|| {
+        std::env::var("POPGUARD_TRACE")
+            .or_else(|_| std::env::var("DEFILTER_TRACE"))
+            .is_ok()
+    })
 }
 
 fn trace(msg: impl AsRef<str>) {
@@ -138,10 +146,7 @@ impl Shared {
     }
 
     pub fn config(&self) -> Config {
-        self.cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn set_config(&self, cfg: Config) {
@@ -181,7 +186,7 @@ pub fn start(shared: Arc<Shared>) -> bool {
         return false;
     }
     std::thread::Builder::new()
-        .name("defilter-hook".into())
+        .name("popguard-hook".into())
         .spawn(|| unsafe { hook_loop() })
         .is_ok()
 }
@@ -304,10 +309,7 @@ fn process(raw: isize) {
             trace("  -> own process, skip");
             return;
         }
-        if IGNORED_EXE
-            .iter()
-            .any(|e| info.exe.eq_ignore_ascii_case(e))
-        {
+        if IGNORED_EXE.iter().any(|e| info.exe.eq_ignore_ascii_case(e)) {
             trace("  -> ignored exe, skip");
             return;
         }
@@ -355,17 +357,19 @@ fn process(raw: isize) {
         }
 
         // 1) 白名单优先
-        if cfg
-            .rules
-            .iter()
-            .any(|r| r.enabled && r.kind == RuleKind::White && r.matches(&info.title, &info.class, &info.exe))
-        {
+        if cfg.rules.iter().any(|r| {
+            r.enabled && r.kind == RuleKind::White && r.matches(&info.title, &info.class, &info.exe)
+        }) {
             return;
         }
 
         // 2) 黑名单规则
         let mut hit: Option<(Action, String)> = None;
-        for r in cfg.rules.iter().filter(|r| r.enabled && r.kind == RuleKind::Black) {
+        for r in cfg
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.kind == RuleKind::Black)
+        {
             if r.matches(&info.title, &info.class, &info.exe) {
                 let scope = r.scope.label();
                 hit = Some((r.action, format!("规则「{}」·{}", r.pattern, scope)));
@@ -387,7 +391,10 @@ fn process(raw: isize) {
         };
 
         let ok = perform(action, hwnd, info.pid);
-        trace(format!("  -> HIT {reason} action={} ok={ok}", action.label()));
+        trace(format!(
+            "  -> HIT {reason} action={} ok={ok}",
+            action.label()
+        ));
         shared.hits.fetch_add(1, Ordering::Relaxed);
         let _ = shared.tx.send(LogItem {
             ts: now_str(),
@@ -647,7 +654,7 @@ struct OwnCtx {
     out: HWND,
 }
 
-    unsafe extern "system" fn own_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
+unsafe extern "system" fn own_proc(hwnd: HWND, lparam: LPARAM) -> i32 {
     let ctx = &mut *(lparam as *mut OwnCtx);
     if !ctx.out.is_null() {
         return TRUE;
@@ -670,9 +677,45 @@ struct OwnCtx {
 }
 
 /// 窗口属性标记：第二个实例（用户再次双击 exe）靠它跨进程找到已在运行的主窗口
-const MAIN_PROP: &str = "DeFilter.MainWindow";
+const MAIN_PROP: &str = "PopGuard.MainWindow";
 
-/// 首帧调用一次：给主窗口打上标记
+/// 关闭键子类化的 id（本进程内唯一即可）
+const MAIN_SUBCLASS_ID: usize = 0x4446_0001;
+
+/// 主窗口子类过程：接管 `WM_CLOSE`。
+///
+/// 关闭键不能交给 tao / Dioxus 的 `WindowCloseBehaviour` 处理。它们的
+/// `Window::set_visible(false)` 只有在自身缓存的 `WindowFlags::VISIBLE` 发生变化时才会真正
+/// 调用 `ShowWindow(SW_HIDE)`（tao `window_state.rs::apply_diff` 在 diff 为空时直接 return）。
+/// 而本程序从托盘线程 / 第二个实例恢复窗口时拿不到 tao 的 `Window`（`!Send`），只能用
+/// `ShowWindow(SW_SHOW/SW_RESTORE)`，tao 的标志就永远停在 `false`。此后再点关闭键，
+/// `set_visible(false)` 判定为「没有变化」→ 什么都不做，表现为「按关闭键没有任何反应」。
+///
+/// 所以这里用 Win32 子类化把关闭键彻底接管，不再依赖任何缓存标志：
+/// 先隐藏窗口（立即生效，WebView 与拦截线程继续跑），再按配置决定后续动作。
+unsafe extern "system" fn main_wnd_subclass(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_CLOSE {
+        let to_tray = shared().map(|s| s.config().close_to_tray).unwrap_or(true);
+        ShowWindow(hwnd, SW_HIDE);
+        if !to_tray {
+            // 配置为「关闭即退出」：让 UI 线程存盘后正常退出，超时由托盘侧兜底强退
+            crate::tray::request_exit();
+        }
+        // 收进托盘时不用额外通知：UI 线程下一帧的 watch_visibility 会看到「用户关窗」，
+        // 弹出一次托盘提示；配置为退出时 handle_tray 会先于它拿到 Exit 命令
+        return 0;
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// 首帧调用一次：给主窗口打上标记 + 挂关闭键子类
 pub fn mark_main_window() {
     let hwnd = own_main_window();
     if hwnd.is_null() {
@@ -680,6 +723,13 @@ pub fn mark_main_window() {
     }
     unsafe {
         SetPropW(hwnd, wide_z(MAIN_PROP).as_ptr(), 1 as *mut std::ffi::c_void);
+        // 子类化可能因为 comctl32 不可用而失败；失败时退回 Dioxus 的 WindowHides
+        // （只有在窗口从未被 Win32 直接显示/隐藏过时才是可靠的，聊胜于无）
+        let ok = SetWindowSubclass(hwnd, Some(main_wnd_subclass), MAIN_SUBCLASS_ID, 0);
+        if ok == 0 {
+            // 装不上就退回 Dioxus 的 WindowHides（只在窗口没被 Win32 直接动过时可靠）
+            trace(format!("SetWindowSubclass failed on #{:x}", hwnd as isize));
+        }
     }
 }
 
@@ -840,15 +890,7 @@ pub fn drop_main_window_topmost() {
         return;
     }
     unsafe {
-        SetWindowPos(
-            hwnd,
-            HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     }
 }
 
@@ -860,7 +902,9 @@ use windows_sys::Win32::System::Registry::{
 };
 
 const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_VALUE: &str = "DeFilter";
+const RUN_VALUE: &str = "PopGuard";
+/// 改名前的自启项名字：启动时迁移到 `PopGuard` 并删掉旧值，避免任务管理器里出现两条
+const LEGACY_RUN_VALUE: &str = "DeFilter";
 /// 任务管理器「启动」页对 Run 项的启用/禁用状态（REG_BINARY，首字节 0x02 = 启用）
 const APPROVED_KEY: &str =
     "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
@@ -871,7 +915,7 @@ fn wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// 期望写进注册表的命令行：`"C:\...\defilter.exe" --silent`
+/// 期望写进注册表的命令行：`"C:\...\popguard.exe" --silent`
 fn autostart_command() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
     Some(format!("\"{}\" {SILENT_ARG}", exe.display()))
@@ -897,7 +941,14 @@ fn write_run_value(cmd: &str) -> bool {
         for unit in cmd.encode_utf16().chain(std::iter::once(0u16)) {
             data.extend_from_slice(&unit.to_le_bytes());
         }
-        let ok = RegSetValueExW(key, name.as_ptr(), 0, REG_SZ, data.as_ptr(), data.len() as u32) == 0;
+        let ok = RegSetValueExW(
+            key,
+            name.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr(),
+            data.len() as u32,
+        ) == 0;
         RegCloseKey(key);
         ok
     }
@@ -905,13 +956,24 @@ fn write_run_value(cmd: &str) -> bool {
 
 /// 读回 Run 项的原始命令行（去掉结尾 NUL）
 fn read_run_value() -> Option<String> {
+    read_run_value_named(RUN_VALUE)
+}
+
+fn read_run_value_named(value: &str) -> Option<String> {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         let sub = wide_z(RUN_KEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
             return None;
         }
-        let name = wide_z(RUN_VALUE);
+        let name = wide_z(value);
         let mut ty: u32 = 0;
         let mut size: u32 = 0;
         let rc = RegQueryValueExW(
@@ -954,7 +1016,14 @@ fn startup_approved_disabled() -> bool {
     unsafe {
         let mut key: HKEY = std::ptr::null_mut();
         let sub = wide_z(APPROVED_KEY);
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
             return false;
         }
         let name = wide_z(RUN_VALUE);
@@ -989,6 +1058,22 @@ fn clear_startup_approved() {
     }
 }
 
+/// 删掉 Run 下指定名字的值；不存在也算成功（幂等）
+fn delete_run_value(name: &str) -> bool {
+    unsafe {
+        let mut key: HKEY = std::ptr::null_mut();
+        let sub = wide_z(RUN_KEY);
+        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_SET_VALUE, &mut key) != 0 {
+            return false;
+        }
+        let name = wide_z(name);
+        let rc = RegDeleteValueW(key, name.as_ptr());
+        RegCloseKey(key);
+        // 2 = ERROR_FILE_NOT_FOUND：本来就没有
+        rc == 0 || rc == 2
+    }
+}
+
 pub fn set_autostart(enable: bool) -> bool {
     if enable {
         let Some(cmd) = autostart_command() else {
@@ -998,26 +1083,12 @@ pub fn set_autostart(enable: bool) -> bool {
             return false;
         }
         clear_startup_approved();
+        delete_run_value(LEGACY_RUN_VALUE);
         true
     } else {
-        unsafe {
-            let mut key: HKEY = std::ptr::null_mut();
-            let sub = wide_z(RUN_KEY);
-            if RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                sub.as_ptr(),
-                0,
-                KEY_SET_VALUE | KEY_QUERY_VALUE,
-                &mut key,
-            ) != 0
-            {
-                return false;
-            }
-            let name = wide_z(RUN_VALUE);
-            let ok = RegDeleteValueW(key, name.as_ptr()) == 0;
-            RegCloseKey(key);
-            ok
-        }
+        let ok = delete_run_value(RUN_VALUE);
+        delete_run_value(LEGACY_RUN_VALUE);
+        ok
     }
 }
 
@@ -1028,7 +1099,14 @@ pub fn system_prefers_dark() -> bool {
     unsafe {
         let sub = wide_z("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
         let mut key: HKEY = std::ptr::null_mut();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut key) != 0 {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != 0
+        {
             return false;
         }
         let name = wide_z("AppsUseLightTheme");
@@ -1054,14 +1132,25 @@ pub fn autostart_enabled() -> bool {
 
 /// 旧版本写进 Run 的命令行不带 `--silent`（或 exe 已被挪走），开机会弹主窗口。
 /// 启动时静默改写一次，已开启自启的用户不需要手动去设置里关掉再打开。
+/// 旧名 `DeFilter` 的自启项在这里迁移到 `PopGuard`，并删掉旧值。
 pub fn migrate_autostart() {
-    let Some(current) = read_run_value() else {
-        return;
-    };
     let Some(want) = autostart_command() else {
         return;
     };
-    if !current.eq_ignore_ascii_case(&want) {
+    let current = read_run_value();
+    let legacy = read_run_value_named(LEGACY_RUN_VALUE);
+    if current.is_none() {
+        // 只有旧值 → 接续到新名字（用户原本开着自启，改名后不该被关掉）
+        if legacy.is_some() && write_run_value(&want) {
+            delete_run_value(LEGACY_RUN_VALUE);
+        }
+        return;
+    }
+    if !current.unwrap_or_default().eq_ignore_ascii_case(&want) {
         write_run_value(&want);
+    }
+    // 两个值同时存在：清掉旧的，任务管理器里只留一条
+    if legacy.is_some() {
+        delete_run_value(LEGACY_RUN_VALUE);
     }
 }

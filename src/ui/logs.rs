@@ -26,11 +26,8 @@ pub fn LogsPage() -> Element {
             continue;
         }
         if !filter.is_empty() {
-            let hay = format!(
-                "{} {} {}",
-                item.info.title, item.info.class, item.info.exe
-            )
-            .to_lowercase();
+            let hay =
+                format!("{} {} {}", item.info.title, item.info.class, item.info.exe).to_lowercase();
             if !hay.contains(&filter) {
                 continue;
             }
@@ -48,7 +45,11 @@ pub fn LogsPage() -> Element {
         &total.to_string(),
         ("", "上限 600 条"),
     ));
-    cards.push(widgets::stat("命中拦截", &hits_n.to_string(), ("", "命中规则")));
+    cards.push(widgets::stat(
+        "命中拦截",
+        &hits_n.to_string(),
+        ("", "命中规则"),
+    ));
     cards.push(widgets::stat(
         "命中占比",
         &format!("{ratio}%"),
@@ -102,10 +103,15 @@ pub fn LogsPage() -> Element {
     };
 
     let mut actions: Vec<Element> = Vec::new();
-    actions.push(widgets::text_btn("清空", "", "清空内存中的日志（不影响规则）", move |_| {
-        s.logs.put(Vec::new());
-        s.notify("日志已清空");
-    }));
+    actions.push(widgets::text_btn(
+        "清空",
+        "",
+        "清空内存中的日志（不影响规则）",
+        move |_| {
+            s.logs.put(Vec::new());
+            s.notify("日志已清空");
+        },
+    ));
     actions.push(widgets::search_input(
         &s.log_filter(),
         "搜索标题 / 类名 / 进程",

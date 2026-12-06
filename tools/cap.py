@@ -87,7 +87,7 @@ def grab_screen(path):
     return 0
 
 if __name__ == "__main__":
-    title = sys.argv[1] if len(sys.argv) > 1 else "DeFilter"
+    title = sys.argv[1] if len(sys.argv) > 1 else "PopGuard"
     out = sys.argv[2] if len(sys.argv) > 2 else r"E:\de-fillter\target\shots\shot.png"
     if title == "-":
         sys.exit(grab_screen(out))

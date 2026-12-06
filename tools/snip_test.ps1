@@ -1,6 +1,6 @@
 ﻿# 截屏选窗端到端验证：假弹窗 -> Ctrl+Alt+S -> 覆盖层 -> 点选 -> 确认卡片 -> Enter 建规则
 # 只读写 tools/shots 下的临时配置，不动用户真实配置。
-param([string]$Exe = 'E:\de-fillter\target\debug\defilter.exe', [string]$Theme = 'dark')
+param([string]$Exe = 'E:\de-fillter\target\debug\popguard.exe', [string]$Theme = 'dark')
 
 Add-Type @"
 using System; using System.Runtime.InteropServices;
@@ -24,8 +24,8 @@ New-Item -ItemType Directory -Force -Path $out | Out-Null
 $tmp = "$out\snip_config.json"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 [IO.File]::WriteAllText($tmp, ('{"theme":"' + $Theme + '","intercept_enabled":true,"learn_mode":true,"rules":[]}'), $utf8)
-$env:DEFILTER_CONFIG = $tmp
-$env:DEFILTER_TAB = 'rules'
+$env:POPGUARD_CONFIG = $tmp
+$env:POPGUARD_TAB = 'rules'
 
 function Shot($hwnd, $name) {
     $r = New-Object S+R
@@ -47,12 +47,12 @@ function ShotScreen($name) {
     $g.Dispose(); $bmp.Dispose()
 }
 
-# 1) 启动 DeFilter，等窗口出现
+# 1) 启动 PopGuard，等窗口出现
 $app = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Milliseconds 3500
 $app.Refresh()
 $hwnd = $app.MainWindowHandle
-if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [S]::ByTitle('DeFilter · 弹窗拦截器') }
+if ($hwnd -eq [IntPtr]::Zero) { $hwnd = [S]::ByTitle('PopGuard · 弹窗拦截器') }
 if ($hwnd -eq [IntPtr]::Zero) { 'APP_WINDOW_NOT_FOUND'; Stop-Process -Id $app.Id -Force; exit 2 }
 [S]::SetForegroundWindow($hwnd) | Out-Null
 Start-Sleep -Milliseconds 900

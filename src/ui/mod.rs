@@ -343,7 +343,11 @@ impl Store {
         self.cfg.edit(|c| c.intercept_enabled = now);
         ctx().shared.paused.store(false, Ordering::Relaxed);
         self.touch();
-        self.notify(if now { "已启用拦截" } else { "已暂停拦截" });
+        self.notify(if now {
+            "已启用拦截"
+        } else {
+            "已暂停拦截"
+        });
     }
 
     fn save_now(&self) {
@@ -365,7 +369,7 @@ impl Store {
         if !self.tray_hint_shown() {
             self.tray_hint_shown.put(true);
             tray::balloon(
-                "DeFilter 仍在后台运行",
+                "PopGuard 仍在后台运行",
                 "关闭窗口不会退出程序。左键托盘图标打开主界面，右键可暂停拦截或退出。",
             );
         }
@@ -399,7 +403,7 @@ impl Store {
         if !self.tray_hint_shown() {
             self.tray_hint_shown.put(true);
             tray::balloon(
-                "DeFilter 仍在后台运行",
+                "PopGuard 仍在后台运行",
                 "关闭窗口不会退出程序。左键托盘图标打开主界面，右键可暂停拦截或退出。",
             );
         }
@@ -437,7 +441,7 @@ impl Store {
         };
         let rules = self.cfg().rules.iter().filter(|r| r.enabled).count();
         tray::set_tip(&format!(
-            "DeFilter {} · {state} · 已拦截 {hits} 次 · {rules} 条规则",
+            "PopGuard {} · {state} · 已拦截 {hits} 次 · {rules} 条规则",
             env!("CARGO_PKG_VERSION")
         ));
         tray::set_paused(paused);
@@ -505,7 +509,8 @@ impl Store {
         let action = self.pick_action();
         let act_now = self.pick_act();
         self.cfg.edit(|c| {
-            c.rules.push(Rule::new(RuleKind::Black, pattern, basis.scope(), action));
+            c.rules
+                .push(Rule::new(RuleKind::Black, pattern, basis.scope(), action));
         });
         self.touch();
         if act_now {
@@ -583,7 +588,8 @@ impl Store {
         self.handle_tray();
 
         // 3) 主题跟随（每 3 秒查一次注册表）
-        if self.cfg().theme == Theme::System && self.sys_checked_at().elapsed() > Duration::from_secs(3)
+        if self.cfg().theme == Theme::System
+            && self.sys_checked_at().elapsed() > Duration::from_secs(3)
         {
             self.sys_checked_at.put(Instant::now());
             let sys = win::system_prefers_dark();
@@ -635,7 +641,6 @@ impl Store {
             }
             self.last_tab.put(Some(tab));
         }
-
     }
 }
 
@@ -673,7 +678,9 @@ pub fn App() -> Element {
     let initial = boot.initial.clone();
     let sys0 = win::system_prefers_dark();
     let dark0 = initial.theme.resolve(sys0);
-    let tab0 = std::env::var("DEFILTER_TAB")
+    // 启动时落在哪个页签：POPGUARD_TAB（旧名 DEFILTER_TAB）供自动化截图用
+    let tab0 = std::env::var("POPGUARD_TAB")
+        .or_else(|_| std::env::var("DEFILTER_TAB"))
         .ok()
         .and_then(|v| Tab::from_env(&v))
         .unwrap_or(Tab::Rules);
@@ -880,7 +887,7 @@ fn sidebar(s: Store) -> Element {
             div { class: "side-brand",
                 {widgets::brand_mark()}
                 div { class: "brand-text",
-                    span { class: "brand-name", "DeFilter" }
+                    span { class: "brand-name", "PopGuard" }
                     span { class: "brand-sub", "v{version}" }
                 }
             }
@@ -1017,11 +1024,7 @@ fn pick_dialog(s: Store) -> Element {
     };
     let can_add = !pattern.trim().is_empty();
     let rule_line = if pattern.trim().is_empty() {
-        format!(
-            "规则：{} 包含 «（空）» → {}",
-            basis.label(),
-            action.label()
-        )
+        format!("规则：{} 包含 «（空）» → {}", basis.label(), action.label())
     } else {
         format!(
             "规则：{} 包含 «{}» → {}",

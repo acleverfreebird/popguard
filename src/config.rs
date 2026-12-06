@@ -269,16 +269,33 @@ fn wildcard(p: &str, h: &str) -> bool {
     pi == pb.len()
 }
 
+/// 改名前的配置位置（DeFilter）。首次以新名字启动时自动接续，用户不必重配规则。
+const LEGACY_FILE: &str = "defilter_config.json";
+const LEGACY_DIR: &str = "DeFilter";
+
+pub const CONFIG_FILE: &str = "popguard_config.json";
+
 /// 配置持久化路径：优先 exe 同目录（便携模式），不可写时回退 %APPDATA%。
-/// 环境变量 `DEFILTER_CONFIG` 可强制指定路径（便携 / 自动化测试用）。
+/// 环境变量 `POPGUARD_CONFIG` 可强制指定路径（便携 / 自动化测试用）。
 pub fn config_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("DEFILTER_CONFIG") {
-        return PathBuf::from(p);
+    // 旧变量名仍然接受，避免已有脚本 / 快捷方式失效
+    for var in ["POPGUARD_CONFIG", "DEFILTER_CONFIG"] {
+        if let Some(p) = std::env::var_os(var) {
+            return PathBuf::from(p);
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let candidate = dir.join("defilter_config.json");
+            let candidate = dir.join(CONFIG_FILE);
             if candidate.exists() {
+                return candidate;
+            }
+            // 旧名配置存在则改名接续；改名失败（占用 / 只读）就直接沿用旧文件
+            let legacy = dir.join(LEGACY_FILE);
+            if legacy.exists() {
+                if fs::rename(&legacy, &candidate).is_err() {
+                    return legacy;
+                }
                 return candidate;
             }
             // 首次运行直接落一份完整默认配置，方便用户手工编辑
@@ -292,7 +309,16 @@ pub fn config_path() -> PathBuf {
     let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("DeFilter");
+    let dir = base.join("PopGuard");
+    // 新目录不存在而旧目录有配置：整目录改名接续（失败则继续用旧目录）
+    if !dir.exists() {
+        let legacy = base.join(LEGACY_DIR);
+        if legacy.is_dir() {
+            if fs::rename(&legacy, &dir).is_err() {
+                return legacy.join("config.json");
+            }
+        }
+    }
     let _ = fs::create_dir_all(&dir);
     dir.join("config.json")
 }
@@ -314,4 +340,84 @@ pub fn load(path: &PathBuf) -> Config {
 pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(cfg).unwrap_or_default();
     fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn substring_match_is_case_insensitive() {
+        assert!(pattern_match("广告弹窗", "【广告弹窗】今日推荐"));
+        assert!(pattern_match("CLOUDMUSIC.EXE", "cloudmusic.exe"));
+        assert!(!pattern_match("广告", ""));
+        assert!(!pattern_match("", "广告"));
+        assert!(!pattern_match("   ", "广告"));
+    }
+
+    #[test]
+    fn wildcard_covers_whole_field() {
+        assert!(pattern_match("*.exe", "cloudmusic.exe"));
+        assert!(pattern_match("cloud*", "cloudmusic.exe"));
+        assert!(pattern_match("c?oud*", "cloudmusic.exe"));
+        assert!(pattern_match("*广告*", "右下角广告弹窗"));
+        assert!(!pattern_match("*.dll", "cloudmusic.exe"));
+        assert!(!pattern_match("广告弹出", "广告弹窗"));
+    }
+
+    #[test]
+    fn wildcard_backtracking_handles_multiple_stars() {
+        assert!(pattern_match("a*b*c", "aXXbYYc"));
+        assert!(!pattern_match("a*b*c", "aXXbYY"));
+        assert!(pattern_match("*", "任意内容"));
+        assert!(pattern_match("a**b", "ab"));
+        assert!(!pattern_match("a**b", "a"));
+    }
+
+    #[test]
+    fn scope_limits_which_field_matches() {
+        let title_only = Rule::new(
+            RuleKind::Black,
+            "广告",
+            Scope {
+                title: true,
+                ..Default::default()
+            },
+            Action::Close,
+        );
+        assert!(title_only.matches("广告弹窗", "SomeClass", "app.exe"));
+        assert!(!title_only.matches("正常窗口", "广告", "广告.exe"));
+
+        // 三个布尔全为 false 等同全选，类名命中即算命中
+        let any_field = Rule::new(RuleKind::Black, "广告", Scope::default(), Action::Close);
+        assert!(any_field.matches("正常窗口", "广告", "app.exe"));
+        assert!(any_field.matches("正常窗口", "SomeClass", "广告.exe"));
+    }
+
+    #[test]
+    fn disabled_or_empty_rule_never_matches() {
+        let empty = Rule::new(RuleKind::Black, "", Scope::ALL, Action::Close);
+        assert!(!empty.matches("广告弹窗", "广告", "广告.exe"));
+    }
+
+    #[test]
+    fn action_raw_values_round_trip() {
+        for a in Action::ALL {
+            assert_eq!(Action::from_raw(a.raw()), Some(a));
+        }
+        assert_eq!(Action::from_raw("bogus"), None);
+    }
+
+    #[test]
+    fn default_config_keeps_taskbar_whitelisted() {
+        let cfg = Config::default();
+        let tray = cfg
+            .rules
+            .iter()
+            .find(|r| r.pattern == "Shell_TrayWnd")
+            .expect("默认规则应包含任务栏白名单");
+        assert_eq!(tray.kind, RuleKind::White);
+        assert!(tray.scope.class);
+        assert!(!tray.scope.title);
+    }
 }

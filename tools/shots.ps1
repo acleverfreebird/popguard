@@ -13,17 +13,17 @@ public class W2 {
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $out = "E:\de-fillter\tools\shots"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-$cfg = "E:\de-fillter\defilter_config.json"
+$cfg = "E:\de-fillter\popguard_config.json"
 $tmp = "$out\shot_config.json"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $backup = [IO.File]::ReadAllText($cfg, $utf8)
-$env:DEFILTER_CONFIG = $tmp
+$env:POPGUARD_CONFIG = $tmp
 
 function Shot($tab, $name, $theme, $w, $h) {
-    $env:DEFILTER_TAB = $tab
+    $env:POPGUARD_TAB = $tab
     $text = $backup -replace '"theme"\s*:\s*"[A-Za-z]+"', "`"theme`": `"$theme`""
     [IO.File]::WriteAllText($tmp, $text, $utf8)
-    $p = Start-Process -FilePath 'E:\de-fillter\defilter.exe' -PassThru
+    $p = Start-Process -FilePath 'E:\de-fillter\popguard.exe' -PassThru
     Start-Sleep -Seconds 3
     $p.Refresh()
     # DPI scale: physical width / default logical width (1000)

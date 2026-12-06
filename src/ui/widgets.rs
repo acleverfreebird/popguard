@@ -77,7 +77,11 @@ pub fn nav_item(
     on_click: impl FnMut(MouseEvent) + 'static,
 ) -> Element {
     let title = title.into();
-    let cls = if active { "nav-item active" } else { "nav-item" };
+    let cls = if active {
+        "nav-item active"
+    } else {
+        "nav-item"
+    };
     rsx! {
         button {
             class: "{cls}",
@@ -301,10 +305,7 @@ pub fn primary_icon_btn(
 }
 
 /// 纯图标按钮（页头「收进托盘」）：22×22，图标居中，提示走 title。
-pub fn tray_btn(
-    title: impl Into<String>,
-    on_click: impl FnMut(MouseEvent) + 'static,
-) -> Element {
+pub fn tray_btn(title: impl Into<String>, on_click: impl FnMut(MouseEvent) + 'static) -> Element {
     let title = title.into();
     rsx! {
         button {
@@ -345,7 +346,11 @@ pub fn chip(
 }
 
 /// iOS 风格开关（`role=switch`，带动画）
-pub fn switch(on: bool, title: impl Into<String>, on_click: impl FnMut(MouseEvent) + 'static) -> Element {
+pub fn switch(
+    on: bool,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
     let title = title.into();
     let cls = if on { "switch on" } else { "switch" };
     rsx! {

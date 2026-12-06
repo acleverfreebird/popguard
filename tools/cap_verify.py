@@ -1,11 +1,11 @@
-# Verify pass: launch a fresh DeFilter with an isolated config, capture each tab.
+# Verify pass: launch a fresh PopGuard with an isolated config, capture each tab.
 # usage: python cap_verify.py <prefix> <theme> [w h]
 import ctypes, ctypes.wintypes as wt, json, os, subprocess, sys, time
 sys.path.insert(0, r"E:\de-fillter\tools")
 import shot_top  # DPI awareness
 
 u32 = ctypes.WinDLL("user32", use_last_error=True)
-EXE = r"E:\de-fillter\target\release\defilter.exe"
+EXE = r"E:\de-fillter\target\release\popguard.exe"
 OUT = r"E:\de-fillter\tools\shots"
 VK = {"1": 0x31, "2": 0x32, "3": 0x33, "4": 0x34}
 TABS = [("rules", "1"), ("logs", "2"), ("windows", "3"), ("settings", "4")]
@@ -18,7 +18,7 @@ def key_combo(vk):
 def find(timeout=15):
     end = time.time() + timeout
     while time.time() < end:
-        h = u32.FindWindowW(None, "DeFilter")
+        h = u32.FindWindowW(None, "PopGuard")
         if h:
             return h
         time.sleep(0.2)
@@ -30,11 +30,11 @@ def main():
     h = int(sys.argv[4]) if len(sys.argv) > 4 else 740
     cfg_path = os.path.join(OUT, f"verify_{prefix}.json")
     # reuse the user's real rules but force theme; never write the real config
-    base = json.load(open(r"E:\de-fillter\defilter_config.json", encoding="utf-8"))
+    base = json.load(open(r"E:\de-fillter\popguard_config.json", encoding="utf-8"))
     base["theme"] = theme
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(base, f, ensure_ascii=False, indent=2)
-    env = dict(os.environ, DEFILTER_CONFIG=cfg_path)
+    env = dict(os.environ, POPGUARD_CONFIG=cfg_path)
     p = subprocess.Popen([EXE], env=env)
     hwnd = find()
     if not hwnd:

@@ -1,4 +1,4 @@
-# Capture each tab of the already-running DeFilter window at CSS scale.
+# Capture each tab of the already-running PopGuard window at CSS scale.
 import ctypes, ctypes.wintypes as wt, sys, time
 sys.path.insert(0, r"E:\de-fillter\tools")
 import shot_top  # sets DPI awareness on import
@@ -16,7 +16,7 @@ def key_combo(vk):
     u32.keybd_event(0x11, 0, 2, 0)
 
 def main():
-    hwnd = u32.FindWindowW(None, "DeFilter")
+    hwnd = u32.FindWindowW(None, "PopGuard")
     if not hwnd:
         print("no window"); return 1
     u32.ShowWindow(hwnd, 9)

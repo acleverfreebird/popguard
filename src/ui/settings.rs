@@ -144,16 +144,26 @@ pub fn SettingsPage() -> Element {
 
     // ---- 配置文件 ----
     let reset_btn: Element = if reset_pending {
-        widgets::danger_btn("再次点击确认恢复", false, "3 秒内再点一次才会生效", move |_| {
-            s.cfg.edit(|c| c.rules = Config::default().rules);
-            s.reset_confirm_at.put(None);
-            s.touch();
-            s.notify("已恢复默认规则");
-        })
+        widgets::danger_btn(
+            "再次点击确认恢复",
+            false,
+            "3 秒内再点一次才会生效",
+            move |_| {
+                s.cfg.edit(|c| c.rules = Config::default().rules);
+                s.reset_confirm_at.put(None);
+                s.touch();
+                s.notify("已恢复默认规则");
+            },
+        )
     } else {
-        widgets::ghost_btn("恢复默认规则", false, "用内置的默认规则替换当前全部规则（其它设置保留）", move |_| {
-            s.reset_confirm_at.put(Some(std::time::Instant::now()));
-        })
+        widgets::ghost_btn(
+            "恢复默认规则",
+            false,
+            "用内置的默认规则替换当前全部规则（其它设置保留）",
+            move |_| {
+                s.reset_confirm_at.put(Some(std::time::Instant::now()));
+            },
+        )
     };
     let config_block = rsx! {
         div { class: "rowline",
@@ -181,7 +191,7 @@ pub fn SettingsPage() -> Element {
     let version = env!("CARGO_PKG_VERSION");
     let about = rsx! {
         div { class: "hint",
-            "DeFilter {version} · Windows 桌面弹窗拦截器 · 不注入、不提权、无驱动"
+            "PopGuard {version} · Windows 桌面弹窗拦截器 · 不注入、不提权、无驱动"
         }
         details { class: "acc",
             summary { "工作原理" }
@@ -197,7 +207,7 @@ pub fn SettingsPage() -> Element {
             ul {
                 li { "管理员权限运行的广告进程，普通权限下只能关闭其窗口，无法结束进程。" }
                 li { "以 UAC 提权对话框、系统通知中心、UWP 通知形式出现的推广内容不在窗口事件范畴。" }
-                li { "Windows 11 默认可能把托盘图标收进「溢出」区域，可在任务栏设置中把 DeFilter 设为始终显示。" }
+                li { "Windows 11 默认可能把托盘图标收进「溢出」区域，可在任务栏设置中把 PopGuard 设为始终显示。" }
                 li { "界面基于 WebView2 渲染；极少数精简版系统若缺少 WebView2 运行时会无法启动界面（拦截与托盘仍可工作）。" }
             }
         }

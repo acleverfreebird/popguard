@@ -12,22 +12,22 @@ public class W {
 Add-Type -AssemblyName System.Windows.Forms,System.Drawing
 $out = "E:\de-fillter\target\shots"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-$cfg = "E:\de-fillter\defilter_config.json"
+$cfg = "E:\de-fillter\popguard_config.json"
 $tmp = "$out\shot_config.json"
 $utf8 = New-Object System.Text.UTF8Encoding $false
 # 只读取真实配置作为模板，写入临时路径，绝不改动用户配置
 $backup = [IO.File]::ReadAllText($cfg, $utf8)
-$env:DEFILTER_CONFIG = $tmp
+$env:POPGUARD_CONFIG = $tmp
 
 function Shot($tab, $name, $theme, $popup) {
-    $env:DEFILTER_TAB = $tab
+    $env:POPGUARD_TAB = $tab
     if ($backup -match '"theme"\s*:') {
         $text = $backup -replace '"theme":\s*"[A-Za-z]+"', "`"theme`": `"$theme`""
     } else {
         $text = $backup -replace '^\s*\{', "{`n  `"theme`": `"$theme`","
     }
     [IO.File]::WriteAllText($tmp, $text, $utf8)
-    $p = Start-Process -FilePath 'E:\de-fillter\defilter.exe' -PassThru
+    $p = Start-Process -FilePath 'E:\de-fillter\popguard.exe' -PassThru
     Start-Sleep -Seconds 3
     $p.Refresh()
     $r = New-Object W+R

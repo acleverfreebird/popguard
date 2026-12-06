@@ -6,7 +6,7 @@
 *.rmeta
 
 # ---- Compiled binaries (root-level build artifacts) ----
-/defilter.exe
+/popguard.exe
 *.exe
 *.dll
 *.lib
@@ -14,9 +14,14 @@
 *.obj
 *.dSYM/
 
+# ---- Installer output (cargo/ISCC 产出的 dist/) ----
+/dist/
+# 安装包图标由 tools/make_icon.py 生成并入库，这里只忽略预览图
+dist/icon-*.png
+
 # ---- Local runtime state / user-specific config ----
 # 运行时生成的本机配置（窗口主题、用户自定义规则），不入库
-/defilter_config.json
+/popguard_config.json
 *.local.json
 *.log
 logs/

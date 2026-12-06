@@ -1,8 +1,9 @@
 [package]
-name = "defilter"
-version = "0.2.0"
+name = "popguard"
+version = "0.3.0"
 edition = "2021"
-description = "DeFilter - Windows 桌面弹窗拦截器"
+description = "PopGuard（弹窗守卫）- Windows 桌面弹窗拦截器"
+authors = ["YG"]
 
 [dependencies]
 # UI：Dioxus 桌面端（WebView2 渲染，RSX + CSS）

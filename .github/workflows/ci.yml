@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: 格式 / 测试 / 构建（Windows x64）
+    runs-on: windows-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: 缓存编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: popguard-windows
+
+      - name: rustfmt 格式检查
+        run: cargo fmt --all --check
+
+      - name: 单元测试
+        run: cargo test --release --locked
+
+      - name: clippy（仅提示，不阻断；存量告警见任务日志）
+        run: cargo clippy --all-targets
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - name: 校验产物
+        shell: pwsh
+        run: |
+          $exe = "target\release\popguard.exe"
+          if (-not (Test-Path $exe)) { throw "缺少产物：$exe" }
+          $size = (Get-Item $exe).Length
+          Write-Host ("popguard.exe = {0:N0} 字节" -f $size)
+          # 带 Dioxus + WebView2 的桌面程序不可能只有几百 KB，过小说明构建异常
+          if ($size -lt 2MB) { throw "产物异常：$size 字节，疑似空壳" }
+
+      - name: 上传开发产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: popguard-dev-${{ github.sha }}
+          path: target/release/popguard.exe
+          retention-days: 7

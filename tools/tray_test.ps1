@@ -1,9 +1,9 @@
 # Tray integration check (ASCII only to avoid PS 5.1 encoding issues).
 # Starts the app, locates the tray icon, captures the tray area, closes the main
 # window (should go to tray), verifies the process is still alive, captures again.
-param([string]$Exe = 'E:\de-fillter\defilter.exe', [string]$Dir = 'E:\de-fillter\tools\shots')
+param([string]$Exe = 'E:\de-fillter\popguard.exe', [string]$Dir = 'E:\de-fillter\tools\shots')
 
-Get-Process defilter -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process popguard -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Seconds 1
 
 Add-Type @"
@@ -44,7 +44,7 @@ $p = Start-Process -FilePath $Exe -PassThru
 Start-Sleep -Seconds 5
 $p.Refresh()
 $main = $p.MainWindowHandle
-$trayHwnd = [Tray]::FindWindowW('DeFilterTrayWindow', $null)
+$trayHwnd = [Tray]::FindWindowW('PopGuardTrayWindow', $null)
 "main hwnd   : $main"
 "tray hwnd   : $trayHwnd"
 if ($trayHwnd -eq [IntPtr]::Zero) { "FAIL: tray window not created"; Stop-Process -Id $p.Id -Force; exit 1 }
