@@ -7,6 +7,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FALSE, HANDLE, HWND, LPARAM, RECT, TRUE};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -17,11 +24,12 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, GetClassNameW, GetMessageW, GetPropW, GetSystemMetrics, GetWindow,
     GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetPropW, SetWindowPos, ShowWindow, TranslateMessage,
-    GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE,
-    SetForegroundWindow, WM_CLOSE, WM_HOTKEY, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME,
+    HICON, IsIconic, IsWindow, IsWindowVisible, PostMessageW, SendMessageW, SetPropW,
+    SetWindowPos, ShowWindow, TranslateMessage, GWL_EXSTYLE, GWL_STYLE, GW_OWNER, HWND_NOTOPMOST,
+    HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, WM_CLOSE,
+    WM_HOTKEY, WM_SETICON, WS_CAPTION, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME,
 };
 
 use crate::config::{Action, Config, RuleKind};
@@ -672,6 +680,103 @@ pub fn mark_main_window() {
     }
     unsafe {
         SetPropW(hwnd, wide_z(MAIN_PROP).as_ptr(), 1 as *mut std::ffi::c_void);
+    }
+}
+
+/// 隐藏主窗口（收进托盘）：直接用 Win32，不依赖 UI 线程/WebView 状态
+pub fn hide_main_window() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+/// 显示并激活主窗口（托盘左键 / 第二个实例 / 截屏确认）
+pub fn show_main_window() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
+}
+
+/// 主窗口当前是否可见（关闭窗口 → 托盘 / 退出的判定依据）
+pub fn main_window_visible() -> bool {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return false;
+    }
+    unsafe { IsWindowVisible(hwnd) != 0 }
+}
+
+/// 从别的线程轻推一下界面重绘（截屏线程完成时用）
+pub fn nudge_ui() {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+}
+
+/// 深色标题栏。
+///
+/// Windows 10 1809 起支持，属性号先试 20（20H1+）再退 19（1809）；两个都失败就保持
+/// 系统默认配色，不影响功能。标题栏跟随应用主题，避免深色界面顶着一条白色标题栏。
+pub fn set_dark_titlebar(dark: bool) {
+    let hwnd = own_main_window();
+    if hwnd.is_null() {
+        return;
+    }
+    let value: i32 = i32::from(dark);
+    unsafe {
+        let p = &value as *const i32 as *const std::ffi::c_void;
+        if DwmSetWindowAttribute(hwnd, 20, p, 4) != 0 {
+            DwmSetWindowAttribute(hwnd, 19, p, 4);
+        }
+    }
+}
+
+/// 给主窗口设置标题栏 / 任务栏图标（HICON 生命周期由调用方持有，这里不销毁）
+pub fn set_main_window_icon(icon: HICON) {
+    let hwnd = own_main_window();
+    if hwnd.is_null() || icon.is_null() {
+        return;
+    }
+    unsafe {
+        SendMessageW(hwnd, WM_SETICON, 0, icon as isize);
+        SendMessageW(hwnd, WM_SETICON, 1, icon as isize);
+    }
+}
+
+/// 把文本写进剪贴板（UTF-16）。失败返回 false
+pub fn set_clipboard_text(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = units.len() * std::mem::size_of::<u16>();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        let mut ok = false;
+        if !handle.is_null() {
+            let dst = GlobalLock(handle) as *mut u16;
+            if !dst.is_null() {
+                std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+                GlobalUnlock(handle);
+                ok = !SetClipboardData(CF_UNICODETEXT as u32, handle).is_null();
+            }
+        }
+        CloseClipboard();
+        ok
     }
 }
 

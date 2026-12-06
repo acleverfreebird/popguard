@@ -7,12 +7,11 @@
 //! - 右键或 Esc 取消；全程不注入任何进程。
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::{size_of, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-
-use eframe::egui;
 
 use windows_sys::Win32::Foundation::{COLORREF, FALSE, HWND, LPARAM, POINT, RECT, TRUE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -35,10 +34,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClassNameW, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindowVisible, LoadCursorW, PostQuitMessage,
     RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_TOPMOST, IDC_CROSS, MSG, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
+    WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ---------- 对外数据 ----------
@@ -49,12 +48,6 @@ pub struct Preview {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-}
-
-impl Preview {
-    pub fn is_empty(&self) -> bool {
-        self.width == 0 || self.height == 0 || self.rgba.is_empty()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -74,16 +67,17 @@ pub enum Outcome {
 
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static QUEUE: Mutex<Vec<Outcome>> = Mutex::new(Vec::new());
-static WAKE: OnceLock<egui::Context> = OnceLock::new();
+/// 界面注入的唤醒钩子：结果就绪时立刻叫醒 UI，不必等下一次轮询
+static WAKE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
-/// 由 App 在创建时注入，用于热键触发后唤醒界面立即取结果
-pub fn set_wake_ctx(ctx: egui::Context) {
-    let _ = WAKE.set(ctx);
+/// 由 UI 在创建时注入，用于热键触发后唤醒界面立即取结果
+pub fn set_wake(f: impl Fn() + Send + Sync + 'static) {
+    let _ = WAKE.set(Box::new(f));
 }
 
 fn wake() {
-    if let Some(ctx) = WAKE.get() {
-        ctx.request_repaint();
+    if let Some(f) = WAKE.get() {
+        f();
     }
 }
 
@@ -188,6 +182,11 @@ struct State {
     vh: i32,
     orig: Layer,
     dim: Layer,
+    /// 合成缓冲：始终保存"此刻应当显示的那一整帧"。
+    /// 所有变化都先画进这里，再由 WM_PAINT 一次性贴到窗口；
+    /// 屏幕上永远不会出现"先整屏压暗、再把高亮区贴回去"的中间态
+    /// —— 那半帧就是移动鼠标时闪烁的根源。
+    back: Layer,
     dragging: bool,
     sx: i32,
     sy: i32,
@@ -195,11 +194,52 @@ struct State {
     cy: i32,
     hover: Option<RECT>,
     hover_label: String,
+    /// 上一帧已经合成进 back 的叠加层，用来精确算出需要还原的矩形。
+    shown: Option<Mark>,
+    /// hwnd → (标题, 进程名)。命中判定每秒可触发上千次，
+    /// 每次 OpenProcess + QueryFullProcessImageNameW 是真正的卡顿源。
+    meta: HashMap<isize, (String, String)>,
     f_title: HFONT,
     f_meta: HFONT,
     b_accent: HBRUSH,
     b_dark: HBRUSH,
     b_white: HBRUSH,
+}
+
+/// 叠加层描述（高亮框 / 选框 + 附属标签）。
+/// windows-sys 的 RECT 没有 PartialEq，因此比较一律走 rect_eq。
+#[derive(Clone, Copy)]
+struct Mark {
+    /// 0 = 悬停高亮，1 = 拖拽框选
+    kind: u8,
+    hi: RECT,
+    /// 气泡或尺寸标签占据的矩形
+    tag: Option<RECT>,
+    /// 文字签名：标题变了也必须重画
+    sig: u64,
+}
+
+/// 气泡 / 尺寸标签的排版结果，绘制与算区域共用同一份几何，
+/// 保证"画到哪里"和"失效到哪里"完全一致。
+#[derive(Clone, Copy)]
+struct BoxG {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    /// 首行文字高度（气泡第二行的定位基准）
+    th: i32,
+}
+
+impl BoxG {
+    fn rect(self) -> RECT {
+        RECT {
+            left: self.x,
+            top: self.y,
+            right: self.x + self.w,
+            bottom: self.y + self.h,
+        }
+    }
 }
 
 impl Drop for State {
@@ -272,6 +312,13 @@ unsafe fn with_overlay() -> Outcome {
             return Outcome::Failed("截图缓冲区创建失败".into());
         }
     };
+    let back = match Layer::new(screen, vw, vh) {
+        Some(l) => l,
+        None => {
+            ReleaseDC(std::ptr::null_mut(), screen);
+            return Outcome::Failed("合成缓冲区创建失败".into());
+        }
+    };
     ReleaseDC(std::ptr::null_mut(), screen);
 
     // 压暗：保留一点冷色调，选中区域再贴回原始像素
@@ -295,6 +342,7 @@ unsafe fn with_overlay() -> Outcome {
         vh,
         orig,
         dim,
+        back,
         dragging: false,
         sx: 0,
         sy: 0,
@@ -302,6 +350,8 @@ unsafe fn with_overlay() -> Outcome {
         cy: vh / 2,
         hover: None,
         hover_label: String::new(),
+        shown: None,
+        meta: HashMap::new(),
         f_title,
         f_meta,
         b_accent,
@@ -312,7 +362,9 @@ unsafe fn with_overlay() -> Outcome {
     let class = wide("DeFilterSnipOverlay");
     let inst = GetModuleHandleW(std::ptr::null());
     let mut wc: WNDCLASSW = zeroed();
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    // 不设 CS_HREDRAW | CS_VREDRAW：本窗口尺寸恒定，保留它们只会让
+    // 任何尺寸相关消息额外触发一次整窗失效。
+    wc.style = 0;
     wc.lpfnWndProc = Some(wndproc);
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(std::ptr::null_mut(), IDC_CROSS);
@@ -349,6 +401,17 @@ unsafe fn with_overlay() -> Outcome {
         }
     });
 
+    // 窗口显示之前就把整帧合成好：显示出来的第一像素就是终态，
+    // 不会出现"先黑/先暗、再补图"的开场闪。
+    STATE.with(|c| {
+        if let Some(st) = c.borrow_mut().as_mut() {
+            BitBlt(st.back.dc, 0, 0, st.vw, st.vh, st.dim.dc, 0, 0, SRCCOPY);
+            st.shown = mark_of(st, st.back.dc);
+            render_mark(st.back.dc, st);
+            hint_bar(st.back.dc, st);
+        }
+    });
+
     ShowWindow(hwnd, SW_SHOW);
     SetWindowPos(
         hwnd,
@@ -362,8 +425,10 @@ unsafe fn with_overlay() -> Outcome {
     BringWindowToTop(hwnd);
     SetForegroundWindow(hwnd);
     SetFocus(hwnd);
-    UpdateWindow(hwnd);
+    // 先标脏再同步刷：ShowWindow 之后立刻把合成好的一帧推到屏幕，
+    // 而不是等消息循环第一次空闲。
     InvalidateRect(hwnd, std::ptr::null(), FALSE);
+    UpdateWindow(hwnd);
 
     let mut msg: MSG = zeroed();
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -411,7 +476,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: i
                     }
                 }
             });
-            InvalidateRect(hwnd, std::ptr::null(), FALSE);
+            // 只有叠加层几何/文字真的变了才会重绘，且只刷变化的那块
+            refresh(hwnd);
             0
         }
         WM_LBUTTONDOWN => {
@@ -423,6 +489,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: usize, lparam: i
                 }
             });
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+            refresh(hwnd);
             0
         }
         WM_LBUTTONUP => {
@@ -592,6 +659,49 @@ fn intersect(a: RECT, b: RECT) -> i64 {
     }
 }
 
+// ---------- 矩形工具（windows-sys 的 RECT 无 PartialEq / Debug） ----------
+
+fn rect_eq(a: &RECT, b: &RECT) -> bool {
+    a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom
+}
+
+fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT {
+        left: a.left.min(b.left),
+        top: a.top.min(b.top),
+        right: a.right.max(b.right),
+        bottom: a.bottom.max(b.bottom),
+    }
+}
+
+fn grow(r: RECT, n: i32) -> RECT {
+    RECT {
+        left: r.left - n,
+        top: r.top - n,
+        right: r.right + n,
+        bottom: r.bottom + n,
+    }
+}
+
+fn clamp_to(r: RECT, vw: i32, vh: i32) -> RECT {
+    RECT {
+        left: r.left.clamp(0, vw),
+        top: r.top.clamp(0, vh),
+        right: r.right.clamp(0, vw),
+        bottom: r.bottom.clamp(0, vh),
+    }
+}
+
+/// FNV-1a：只用来判断标签文字是否变化，不做安全用途。
+fn hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 unsafe fn acceptable(hwnd: HWND) -> bool {
     if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
         return false;
@@ -708,33 +818,156 @@ unsafe fn paint(hwnd: HWND) {
             return;
         }
 
-        BitBlt(hdc, 0, 0, st.vw, st.vh, st.dim.dc, 0, 0, SRCCOPY);
+        // 关键：窗口只接收一次"已经全部画好"的位块传送。
+        // 以前这里是「整屏贴 dim → 再把高亮区贴回 orig」，两段之间
+        // 屏幕上是全暗的，鼠标一动就闪一下。现在 dim/高亮/标签
+        // 全部在 back 里合成完毕，这里只做最后一步搬运。
+        let r = ps.rcPaint;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w > 0 && h > 0 {
+            BitBlt(hdc, r.left, r.top, w, h, st.back.dc, r.left, r.top, SRCCOPY);
+        }
 
-        if st.dragging {
-            if let Some(r) = sel_rect(st) {
-                let w = r.right - r.left;
-                let h = r.bottom - r.top;
-                if w > 1 && h > 1 {
-                    BitBlt(hdc, r.left, r.top, w, h, st.orig.dc, r.left, r.top, SRCCOPY);
-                    frame(hdc, st, &r);
-                    size_tag(hdc, st, &r);
-                }
+        EndPaint(hwnd, &ps);
+    });
+}
+
+/// 增量刷新：把"应显示的画面"里变化的那一小块重新合成，然后只失效那一块。
+/// 返回前会同步把窗口刷出来，避免 WM_PAINT 被连续的鼠标消息饿死导致画面滞后。
+unsafe fn refresh(hwnd: HWND) {
+    let changed = STATE.with(|c| {
+        let mut guard = c.borrow_mut();
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        // 先做一次零开销的比较：同一窗口内移动鼠标时几何完全不变，
+        // 这里直接返回，一次 GDI 调用都不会发生。
+        if key_matches(st.shown.as_ref(), current_key(st).as_ref()) {
+            return false;
+        }
+        let next = mark_of(st, st.back.dc);
+        let area = damage_area(st.vw, st.vh, st.shown.as_ref(), next.as_ref());
+        match area {
+            Some(a) if a.right > a.left && a.bottom > a.top => {
+                // 1) 用压暗底图把这一块恢复成干净的背景
+                BitBlt(
+                    st.back.dc,
+                    a.left,
+                    a.top,
+                    a.right - a.left,
+                    a.bottom - a.top,
+                    st.dim.dc,
+                    a.left,
+                    a.top,
+                    SRCCOPY,
+                );
+                // 2) 重新叠加新内容（含常驻提示条，它可能被上一步擦掉）
+                render_mark(st.back.dc, st);
+                hint_bar(st.back.dc, st);
+                st.shown = next;
+                let mut inv = a;
+                InvalidateRect(hwnd, &mut inv, FALSE);
+                true
             }
-        } else if let Some(r) = st.hover {
+            _ => {
+                st.shown = next;
+                false
+            }
+        }
+    });
+    if changed {
+        UpdateWindow(hwnd);
+    }
+}
+
+/// 当前状态下叠加层的"身份"：拖拽优先，其次悬停。
+fn current_key(st: &State) -> Option<(u8, RECT, u64)> {
+    if st.dragging {
+        sel_rect(st).map(|r| (1u8, r, 0u64))
+    } else {
+        st.hover.map(|r| (0u8, r, hash_str(&st.hover_label)))
+    }
+}
+
+fn key_matches(shown: Option<&Mark>, key: Option<&(u8, RECT, u64)>) -> bool {
+    match (shown, key) {
+        (None, None) => true,
+        (Some(m), Some((kind, rect, sig))) => {
+            m.kind == *kind && rect_eq(&m.hi, rect) && m.sig == *sig
+        }
+        _ => false,
+    }
+}
+
+/// 旧叠加区 ∪ 新叠加区。旧的必须一起还原，否则上一次的气泡/边框会留在屏幕上。
+fn damage_area(vw: i32, vh: i32, prev: Option<&Mark>, next: Option<&Mark>) -> Option<RECT> {
+    let a = prev.map(|m| mark_bounds(vw, vh, m));
+    let b = next.map(|m| mark_bounds(vw, vh, m));
+    match (a, b) {
+        (None, None) => None,
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (Some(x), Some(y)) => Some(clamp_to(union_rect(x, y), vw, vh)),
+    }
+}
+
+fn mark_bounds(vw: i32, vh: i32, m: &Mark) -> RECT {
+    let mut b = grow(m.hi, 4);
+    if let Some(t) = m.tag {
+        b = union_rect(b, grow(t, 3));
+    }
+    clamp_to(b, vw, vh)
+}
+
+unsafe fn mark_of(st: &State, hdc: HDC) -> Option<Mark> {
+    if st.dragging {
+        let r = sel_rect(st).filter(|r| r.right - r.left > 1 && r.bottom - r.top > 1)?;
+        let tag = size_tag_geom(hdc, st, &r).rect();
+        Some(Mark {
+            kind: 1,
+            hi: r,
+            tag: Some(tag),
+            sig: 0,
+        })
+    } else {
+        let r = st.hover?;
+        let tag = if st.hover_label.is_empty() {
+            None
+        } else {
+            Some(bubble_geom(hdc, st, &r, &st.hover_label).rect())
+        };
+        Some(Mark {
+            kind: 0,
+            hi: r,
+            tag,
+            sig: hash_str(&st.hover_label),
+        })
+    }
+}
+
+unsafe fn render_mark(hdc: HDC, st: &State) {
+    if st.dragging {
+        if let Some(r) = sel_rect(st) {
             let w = r.right - r.left;
             let h = r.bottom - r.top;
             if w > 1 && h > 1 {
                 BitBlt(hdc, r.left, r.top, w, h, st.orig.dc, r.left, r.top, SRCCOPY);
                 frame(hdc, st, &r);
-                if !st.hover_label.is_empty() {
-                    bubble(hdc, st, &r, &st.hover_label);
-                }
+                size_tag(hdc, st, &r);
             }
         }
-
-        hint_bar(hdc, st);
-        EndPaint(hwnd, &ps);
-    });
+    } else if let Some(r) = st.hover {
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w > 1 && h > 1 {
+            BitBlt(hdc, r.left, r.top, w, h, st.orig.dc, r.left, r.top, SRCCOPY);
+            frame(hdc, st, &r);
+            if !st.hover_label.is_empty() {
+                bubble(hdc, st, &r, &st.hover_label);
+            }
+        }
+    }
 }
 
 fn sel_rect(st: &State) -> Option<RECT> {
@@ -801,16 +1034,39 @@ unsafe fn update_hover(st: &mut State) {
                 return;
             }
             st.hover = Some(cr);
-            st.hover_label = match crate::win::describe(h as isize) {
-                Some(info) => {
-                    let title = if info.title.trim().is_empty() {
-                        "(无标题窗口)".to_string()
-                    } else {
-                        clip(&info.title, 56)
-                    };
-                    format!("{}\n{}  ·  {}×{}", title, info.exe, info.width, info.height)
-                }
-                None => String::new(),
+            // 以前每个 WM_MOUSEMOVE 都 describe() 一次 → OpenProcess +
+            // QueryFullProcessImageNameW，安全软件在场时单次可达数十毫秒，
+            // 消息循环被拖住，重绘就表现为卡顿式闪烁。这里按 hwnd 缓存。
+            let key = h as isize;
+            let (title, exe, ok) = match st.meta.get(&key) {
+                Some((t, e)) => (t.clone(), e.clone(), true),
+                None => match crate::win::describe(key) {
+                    Some(info) => {
+                        let v = (info.title.clone(), info.exe.clone());
+                        if st.meta.len() >= 512 {
+                            st.meta.clear();
+                        }
+                        st.meta.insert(key, v.clone());
+                        (v.0, v.1, true)
+                    }
+                    None => (String::new(), String::new(), false),
+                },
+            };
+            st.hover_label = if ok {
+                let t = if title.trim().is_empty() {
+                    "(无标题窗口)".to_string()
+                } else {
+                    clip(&title, 56)
+                };
+                format!(
+                    "{}\n{}  ·  {}×{}",
+                    t,
+                    exe,
+                    wr.right - wr.left,
+                    wr.bottom - wr.top
+                )
+            } else {
+                String::new()
             };
         }
         None => {
@@ -875,7 +1131,9 @@ unsafe fn frame(hdc: HDC, st: &State, r: &RECT) {
     }
 }
 
-unsafe fn bubble(hdc: HDC, st: &State, r: &RECT, text: &str) {
+/// 气泡排版（不落笔）。绘制和"失效区域"计算共用这一份几何，
+/// 否则文字换行/换标题时会出现区域与实际绘制不一致 → 残影。
+unsafe fn bubble_geom(hdc: HDC, st: &State, r: &RECT, text: &str) -> BoxG {
     let (title, meta) = match text.split_once('\n') {
         Some((a, b)) => (a, b),
         None => (text, ""),
@@ -893,6 +1151,17 @@ unsafe fn bubble(hdc: HDC, st: &State, r: &RECT, text: &str) {
         x = st.vw - w - 10;
     }
     x = x.max(10);
+    y = y.max(2);
+    BoxG { x, y, w, h, th }
+}
+
+unsafe fn bubble(hdc: HDC, st: &State, r: &RECT, text: &str) {
+    let (title, meta) = match text.split_once('\n') {
+        Some((a, b)) => (a, b),
+        None => (text, ""),
+    };
+    let g = bubble_geom(hdc, st, r, text);
+    let (x, y, w, h, th) = (g.x, g.y, g.w, g.h, g.th);
     round_box(hdc, st.b_dark, x, y, w, h);
     let bar = RECT {
         left: x,
@@ -914,6 +1183,7 @@ unsafe fn bubble(hdc: HDC, st: &State, r: &RECT, text: &str) {
     draw_line(hdc, &wt, &mut tr);
     SelectObject(hdc, old);
     if !meta.is_empty() {
+        let (_, mh) = measure(hdc, st.f_meta, meta);
         SetTextColor(hdc, rgb(158, 169, 186));
         let old = SelectObject(hdc, st.f_meta as HGDIOBJ);
         let mut mr = RECT {
@@ -928,7 +1198,7 @@ unsafe fn bubble(hdc: HDC, st: &State, r: &RECT, text: &str) {
     }
 }
 
-unsafe fn size_tag(hdc: HDC, st: &State, r: &RECT) {
+unsafe fn size_tag_geom(hdc: HDC, st: &State, r: &RECT) -> BoxG {
     let w = r.right - r.left;
     let h = r.bottom - r.top;
     let text = format!("{} × {}", w, h);
@@ -945,6 +1215,21 @@ unsafe fn size_tag(hdc: HDC, st: &State, r: &RECT) {
     }
     x = x.max(8);
     y = y.max(44);
+    BoxG {
+        x,
+        y,
+        w: bw,
+        h: bh,
+        th,
+    }
+}
+
+unsafe fn size_tag(hdc: HDC, st: &State, r: &RECT) {
+    let g = size_tag_geom(hdc, st, r);
+    let (x, y, bw, bh) = (g.x, g.y, g.w, g.h);
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    let text = format!("{} × {}", w, h);
     round_box(hdc, st.b_dark, x, y, bw, bh);
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, rgb(244, 247, 252));
@@ -1110,5 +1395,136 @@ fn monitor_of_cursor() -> RECT {
                 bottom: 0,
             }
         }
+    }
+}
+
+// ---------- 单元测试：防闪烁的核心不变量 ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(l: i32, t: i32, rr: i32, b: i32) -> RECT {
+        RECT {
+            left: l,
+            top: t,
+            right: rr,
+            bottom: b,
+        }
+    }
+
+    /// 悬停在同一窗口内移动鼠标：几何不变 → key 必须命中 → 一次重绘都不发生。
+    #[test]
+    fn same_hover_does_not_repaint() {
+        let hi = r(100, 100, 900, 700);
+        let label = "记事本\nnotepad.exe  ·  800×600";
+        let key = (0u8, hi, hash_str(label));
+        let shown = Mark {
+            kind: 0,
+            hi,
+            tag: Some(r(100, 60, 400, 92)),
+            sig: hash_str(label),
+        };
+        assert!(key_matches(Some(&shown), Some(&key)));
+    }
+
+    /// 换了目标窗口但矩形恰好相同：文字签名不同，必须重绘（否则标题显示上一个窗口）。
+    #[test]
+    fn same_rect_new_title_still_repaints() {
+        let hi = r(0, 0, 100, 100);
+        let shown = Mark {
+            kind: 0,
+            hi,
+            tag: None,
+            sig: hash_str("旧标题"),
+        };
+        let key = (0u8, hi, hash_str("新标题"));
+        assert!(!key_matches(Some(&shown), Some(&key)));
+    }
+
+    /// 进入/离开拖拽态：kind 不同必须重绘。
+    #[test]
+    fn hover_to_drag_repaints() {
+        let hi = r(0, 0, 100, 100);
+        let shown = Mark {
+            kind: 0,
+            hi,
+            tag: None,
+            sig: 0,
+        };
+        let key = (1u8, hi, 0u64);
+        assert!(!key_matches(Some(&shown), Some(&key)));
+    }
+
+    /// 首次进入（无旧叠加层）：失效区就是新叠加层的包围盒。
+    #[test]
+    fn first_mark_damages_its_own_bounds() {
+        let m = Mark {
+            kind: 0,
+            hi: r(200, 200, 400, 300),
+            tag: Some(r(200, 160, 380, 192)),
+            sig: 1,
+        };
+        let a = damage_area(1920, 1080, None, Some(&m)).unwrap();
+        // hi 外扩 4、气泡外扩 3 后取并集
+        assert_eq!((a.left, a.top, a.right, a.bottom), (196, 157, 404, 304));
+    }
+
+    /// 两个不相交的旧/新叠加层：失效区必须覆盖两者的并集，否则旧气泡会残留在屏幕上。
+    #[test]
+    fn damage_covers_old_and_new() {
+        let old = Mark {
+            kind: 0,
+            hi: r(0, 0, 100, 100),
+            tag: None,
+            sig: 1,
+        };
+        let new = Mark {
+            kind: 0,
+            hi: r(500, 500, 600, 600),
+            tag: None,
+            sig: 2,
+        };
+        let a = damage_area(1920, 1080, Some(&old), Some(&new)).unwrap();
+        assert_eq!((a.left, a.top, a.right, a.bottom), (0, 0, 604, 604));
+    }
+
+    /// 离开所有窗口（hover 变成 None）：仍然要把旧高亮区还原掉。
+    #[test]
+    fn leaving_all_windows_restores_old_area() {
+        let old = Mark {
+            kind: 0,
+            hi: r(10, 10, 210, 110),
+            tag: None,
+            sig: 1,
+        };
+        let a = damage_area(1920, 1080, Some(&old), None).unwrap();
+        assert_eq!((a.left, a.top, a.right, a.bottom), (6, 6, 214, 114));
+    }
+
+    /// 失效区不可越界，否则 BitBlt 会读到 DIB 之外。
+    #[test]
+    fn damage_is_clamped_to_screen() {
+        let m = Mark {
+            kind: 0,
+            hi: r(-40, -40, 30, 20),
+            tag: Some(r(1900, 1070, 1960, 1100)),
+            sig: 0,
+        };
+        let a = damage_area(1920, 1080, None, Some(&m)).unwrap();
+        assert_eq!((a.left, a.top, a.right, a.bottom), (0, 0, 1920, 1080));
+    }
+
+    /// 矩形工具本身
+    #[test]
+    fn rect_helpers() {
+        assert!(rect_eq(&r(1, 2, 3, 4), &r(1, 2, 3, 4)));
+        assert!(!rect_eq(&r(1, 2, 3, 4), &r(1, 2, 3, 5)));
+        let u = union_rect(r(0, 0, 10, 10), r(20, 20, 30, 30));
+        assert_eq!((u.left, u.top, u.right, u.bottom), (0, 0, 30, 30));
+        let g = grow(r(10, 10, 20, 20), 3);
+        assert_eq!((g.left, g.top, g.right, g.bottom), (7, 7, 23, 23));
+        assert_ne!(hash_str("a"), hash_str("b"));
+        assert_eq!(hash_str("同一个标题"), hash_str("同一个标题"));
     }
 }

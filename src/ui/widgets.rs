@@ -1,328 +1,549 @@
-//! 自绘控件：分组、列表行、芯片、开关、胶囊、按钮、空状态。
-//! 全部为扁平样式：实色填充、细边框、无阴影。
+//! 自绘控件（Dioxus 版）。
+//!
+//! 这里都是「返回 `Element` 的普通函数」而不是 `#[component]`：控件只做结构 +
+//! 类名，状态与事件由调用方传入，避免为每个小控件维护一套 props 类型，也让
+//! 表格里成百上千行不会因为 props 比较而反复重渲染。
+//!
+//! 所有视觉样式集中在 `theme::BASE_CSS`：类名即规范（`.btn.primary`、`.chip.on`、
+//! `.pill.danger`、`.stat .note` …），页面里只组合类名。
 
-use eframe::egui::{
-    self, Align, Align2, Color32, FontId, Label, Layout, Pos2, Response, RichText, Rounding, Sense,
-    Stroke, TextEdit, TextStyle, Ui, Vec2,
-};
+use dioxus::prelude::*;
 
-use super::theme::{size, Palette};
+// ---------- 卡片 ----------
 
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
-/// 线性混合两个颜色
-pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    Color32::from_rgb(
-        lerp(a.r() as f32, b.r() as f32, t) as u8,
-        lerp(a.g() as f32, b.g() as f32, t) as u8,
-        lerp(a.b() as f32, b.b() as f32, t) as u8,
-    )
-}
-
-// ---------- 分组 ----------
-
-/// 横贯可用宽度的 1px 细线
-pub fn hairline(ui: &mut Ui, p: &Palette) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::ZERO, p.border);
-}
-
-/// 分组：标题行（左侧标题 + 右侧可放操作）+ 细线 + 内容。页面由若干分组组成，不套卡片。
-pub fn section(
-    ui: &mut Ui,
-    p: &Palette,
-    title: &str,
-    right: impl FnOnce(&mut Ui),
-    add: impl FnOnce(&mut Ui),
-) {
-    ui.horizontal(|ui| {
-        ui.set_height(28.0);
-        ui.add(Label::new(
-            RichText::new(title).size(size::TEXT).strong().color(p.text),
-        ));
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
-    hairline(ui, p);
-    ui.add_space(10.0);
-    add(ui);
-}
-
-// ---------- 列表行 ----------
-
-thread_local! {
-    /// 最近一次 `row()` 里每个 `cell()` 实际拿到的矩形，供表头精确复用。
-    static LAST_CELLS: std::cell::RefCell<Vec<egui::Rect>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// 列表行：固定高度、悬停浅灰、底部细线、可选左侧色条。
-pub fn row(
-    ui: &mut Ui,
-    p: &Palette,
-    height: f32,
-    accent: Option<Color32>,
-    add: impl FnOnce(&mut Ui),
-) -> Response {
-    let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::hover());
-    LAST_CELLS.with(|c| c.borrow_mut().clear());
-    let painter = ui.painter();
-    if resp.hovered() {
-        painter.rect_filled(rect, Rounding::ZERO, p.surface2);
-    }
-    painter.rect_filled(
-        egui::Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 1.0), rect.max),
-        Rounding::ZERO,
-        p.border,
-    );
-    if let Some(c) = accent {
-        let bar = egui::Rect::from_min_max(
-            Pos2::new(rect.left(), rect.top() + 10.0),
-            Pos2::new(rect.left() + 3.0, rect.bottom() - 10.0),
-        );
-        painter.rect_filled(bar, Rounding::same(1.5), c);
-    }
-    let builder = egui::UiBuilder::new()
-        .max_rect(rect)
-        .layout(Layout::left_to_right(Align::Center));
-    ui.scope_builder(builder, |ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        ui.add_space(10.0);
-        add(ui);
-    });
-    resp
-}
-
-/// 固定宽度单元格
-pub fn cell(ui: &mut Ui, w: f32, add: impl FnOnce(&mut Ui)) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
-    LAST_CELLS.with(|c| {
-        let mut v = c.borrow_mut();
-        if v.len() < 16 {
-            v.push(rect);
-        }
-    });
-    let builder = egui::UiBuilder::new()
-        .max_rect(rect)
-        .layout(Layout::left_to_right(Align::Center));
-    ui.scope_builder(builder, add);
-}
-
-/// 预留表头条带：返回占位矩形，稍后用 `header_over` 补上文字。
+/// 卡片：标题行（左侧标题 + 可选计数 + 右侧操作）+ 内容。
 ///
-/// 表头必须在数据行之后画：egui 在滚动容器里的首次分配拿不到真实可用宽度，
-/// 先画的表头会被压成一坨。先占位、后补字，就能直接复用数据行的真实列坐标。
-pub fn header_slot(ui: &mut Ui) -> egui::Rect {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w.max(1.0), 26.0), Sense::hover());
-    rect
-}
-
-/// 按最近一行数据单元格的真实 x 坐标绘制表头文字
-pub fn header_over(ui: &mut Ui, p: &Palette, slot: egui::Rect, cols: &[(f32, &str, bool)]) {
-    let font = FontId::proportional(size::TEXT_S);
-    let cells: Vec<egui::Rect> = LAST_CELLS.with(|c| c.borrow().clone());
-    if cells.is_empty() {
-        return;
-    }
-    let painter = ui.painter();
-    painter.rect_filled(
-        egui::Rect::from_min_max(slot.min, Pos2::new(slot.right(), slot.bottom() - 1.0)),
-        Rounding::ZERO,
-        p.surface2,
-    );
-    painter.rect_filled(
-        egui::Rect::from_min_max(Pos2::new(slot.left(), slot.bottom() - 1.0), slot.max),
-        Rounding::ZERO,
-        p.border,
-    );
-    for (i, (_, text, centered)) in cols.iter().enumerate() {
-        if text.is_empty() {
-            continue;
+/// 页面上所有分组都是这个结构：白底、1px 描边、8px 圆角，内容为表格时由 CSS
+/// 抵消内边距让表格铺满卡片（`.card-body>.table`），为表单时保留 12/14 内边距。
+pub fn section(title: &str, count: Option<usize>, actions: Element, body: Element) -> Element {
+    let count_text = count.map(|n| n.to_string()).unwrap_or_default();
+    rsx! {
+        section { class: "card",
+            div { class: "card-head",
+                span { class: "card-title", "{title}" }
+                if count.is_some() {
+                    span { class: "card-count num", "{count_text}" }
+                }
+                div { class: "card-actions", {actions} }
+            }
+            div { class: "card-body", {body} }
         }
-        let Some(cell) = cells.get(i) else { continue };
-        let (pos, align) = if *centered {
-            (Pos2::new(cell.center().x, slot.center().y), Align2::CENTER_CENTER)
-        } else {
-            (Pos2::new(cell.left() + 2.0, slot.center().y), Align2::LEFT_CENTER)
-        };
-        painter.text(pos, align, *text, font.clone(), p.text_muted);
     }
 }
 
-// ---------- 小控件 ----------
-
-/// 胶囊标签（纯展示）
-pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size::TEXT_XS), fg);
-    let pad = Vec2::new(6.0, 2.0);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(3.0), bg);
-    painter.galley(rect.min + pad, galley, fg);
-    resp
+pub fn hairline() -> Element {
+    rsx! { div { class: "hairline" } }
 }
 
-/// 可切换的小按钮（互斥时一组）
-pub fn chip(ui: &mut Ui, p: &Palette, selected: bool, text: &str) -> Response {
-    let fg = if selected { p.accent } else { p.text_muted };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size::TEXT_S), fg);
-    let pad = Vec2::new(9.0, 3.0);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
-    let hover = resp.hovered();
-    let bg = if selected {
-        p.accent_soft
-    } else if hover {
-        p.surface2
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        Stroke::new(1.0_f32, p.accent)
-    } else {
-        Stroke::new(1.0_f32, p.border_strong)
-    };
-    let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(3.0), bg);
-    painter.rect_stroke(rect, Rounding::same(3.0), stroke);
-    painter.galley(rect.min + pad, galley, fg);
-    resp
-}
+// ---------- KPI ----------
 
-/// iOS 风格开关，带动画
-pub fn switch(ui: &mut Ui, p: &Palette, on: &mut bool) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 20.0), Sense::click());
-    if resp.clicked() {
-        *on = !*on;
+/// 指标卡：标签 + 大号数值 + 必填副行。
+///
+/// `note` 为 `(色调, 文案)`：色调为空串时渲染中性小字（`.note`，与标签同色），
+/// 为 `ok` / `danger` / `warn` / `accent` 时渲染成胶囊徽标。副行始终占一行，
+/// 保证四张卡等高、基线对齐。
+pub fn stat(label: &str, value: &str, note: (&str, &str)) -> Element {
+    let (tone, text) = note;
+    rsx! {
+        div { class: "stat",
+            div { class: "label", "{label}" }
+            div { class: "value", "{value}" }
+            if tone.is_empty() {
+                div { class: "note", "{text}" }
+            } else {
+                span { class: "badge {tone}", "{text}" }
+            }
+        }
     }
-    let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let r = rect.shrink(1.0);
-    let bg = mix(p.border_strong, p.accent, t);
-    let painter = ui.painter();
-    painter.rect_filled(r, Rounding::same(r.height() / 2.0), bg);
-    let rad = r.height() / 2.0 - 2.5;
-    let x = lerp(r.left() + 2.5 + rad, r.right() - 2.5 - rad, t);
-    let c = Pos2::new(x, r.center().y);
-    painter.circle_filled(c + Vec2::new(0.0, 0.5), rad, Color32::from_black_alpha(30));
-    painter.circle_filled(c, rad, Color32::WHITE);
-    resp
 }
 
-/// 小方形图标按钮（"×" "▲" "▼"）
-pub fn icon_btn(ui: &mut Ui, p: &Palette, glyph: &str, hover_color: Color32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
-    let hover = resp.hovered();
-    if hover {
-        ui.painter().rect_filled(rect, Rounding::same(3.0), p.surface3);
+/// 指标卡一行（自适应列数，窄窗自动换行成两列）
+pub fn stats(items: Vec<Element>) -> Element {
+    rsx! {
+        div { class: "stats",
+            for i in items { {i} }
+        }
     }
-    let color = if hover { hover_color } else { p.text_faint };
-    let g = ui
-        .painter()
-        .layout_no_wrap(glyph.to_owned(), FontId::proportional(12.0), color);
-    ui.painter().galley(rect.center() - g.size() / 2.0, g, color);
-    resp
 }
 
-/// 无边框文字按钮（表格操作用）
-pub fn text_btn(ui: &mut Ui, p: &Palette, text: &str, color: Color32) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size::TEXT_S), color);
-    let pad = Vec2::new(8.0, 4.0);
-    let (rect, resp) = ui.allocate_exact_size(galley.size() + 2.0 * pad, Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, Rounding::same(3.0), p.surface3);
+// ---------- 导航 ----------
+
+/// 侧边栏导航项：线性图标 + 文案，`active` 时铺浅底
+pub fn nav_item(
+    label: &str,
+    icon: &str,
+    active: bool,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    let cls = if active { "nav-item active" } else { "nav-item" };
+    rsx! {
+        button {
+            class: "{cls}",
+            r#type: "button",
+            title: "{title}",
+            onclick: on_click,
+            {nav_icon(icon)}
+            span { class: "label", "{label}" }
+        }
     }
-    let c = if resp.hovered() { p.text } else { color };
-    ui.painter().galley(rect.min + pad, galley, c);
-    resp
 }
 
-/// 带边框的搜索框
-pub fn search_box(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> Response {
-    ui.add(
-        TextEdit::singleline(text)
-            .hint_text(hint)
-            .desired_width(width)
-            .font(TextStyle::Small)
-            .frame(true),
-    )
+/// 16×16 线性图标（stroke 用 currentColor，随导航项状态变色）
+pub fn nav_icon(kind: &str) -> Element {
+    match kind {
+        // 盾牌 + 对勾：拦截规则
+        "rules" => rsx! {
+            svg {
+                width: "16",
+                height: "16",
+                view_box: "0 0 16 16",
+                fill: "none",
+                stroke_width: "1.4",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                path { d: "M8 1.9 13 3.7V8c0 3.2-2.1 5.2-5 6.3C5.1 13.2 3 11.2 3 8V3.7z" }
+                path { d: "M5.7 7.9 7.3 9.5 10.3 6.4" }
+            }
+        },
+        // 列表 + 圆点：实时日志
+        "logs" => rsx! {
+            svg {
+                width: "16",
+                height: "16",
+                view_box: "0 0 16 16",
+                fill: "none",
+                stroke_width: "1.4",
+                stroke_linecap: "round",
+                circle { cx: "3.3", cy: "4.5", r: "1.1" }
+                circle { cx: "3.3", cy: "8", r: "1.1" }
+                circle { cx: "3.3", cy: "11.5", r: "1.1" }
+                path { d: "M6.6 4.5h6M6.6 8h6M6.6 11.5h6" }
+            }
+        },
+        // 显示器：窗口扫描
+        "scan" => rsx! {
+            svg {
+                width: "16",
+                height: "16",
+                view_box: "0 0 16 16",
+                fill: "none",
+                stroke_width: "1.4",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                rect { x: "1.8", y: "3", width: "12.4", height: "8.2", rx: "1.4" }
+                path { d: "M6 13.6h4M8 11.2v2.4" }
+            }
+        },
+        // 滑杆：设置
+        _ => rsx! {
+            svg {
+                width: "16",
+                height: "16",
+                view_box: "0 0 16 16",
+                fill: "none",
+                stroke_width: "1.4",
+                stroke_linecap: "round",
+                path { d: "M2.6 4.6h6.2M2.6 11.4h6.2" }
+                circle { cx: "11.4", cy: "5.4", r: "1.5" }
+                circle { cx: "6.6", cy: "10.6", r: "1.5" }
+                path { d: "M11.4 6.9v4.6M6.6 9.1V4.4" }
+            }
+        },
+    }
 }
 
-// ---------- 按钮样式 ----------
+// ---------- 按钮 ----------
 
-pub fn primary(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(p.on_accent).strong())
-        .fill(p.accent)
-        .stroke(Stroke::NONE)
-        .rounding(4.0)
-        .min_size(Vec2::new(0.0, 30.0))
+pub fn btn(
+    variant: &str,
+    label: &str,
+    disabled: bool,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    rsx! {
+        button {
+            class: "btn {variant}",
+            r#type: "button",
+            disabled: disabled,
+            title: "{title}",
+            onclick: on_click,
+            "{label}"
+        }
+    }
 }
 
-pub fn ghost(text: impl Into<String>, p: &Palette, color: Color32) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(color))
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.border_strong))
-        .rounding(4.0)
-        .min_size(Vec2::new(0.0, 30.0))
+pub fn primary_btn(
+    label: &str,
+    disabled: bool,
+    title: &str,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    btn("primary", label, disabled, title, on_click)
 }
 
-pub fn danger(text: impl Into<String>, p: &Palette) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.into()).color(p.on_accent).strong())
-        .fill(p.danger)
-        .stroke(Stroke::NONE)
-        .rounding(4.0)
-        .min_size(Vec2::new(0.0, 30.0))
+pub fn ghost_btn(
+    label: &str,
+    disabled: bool,
+    title: &str,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    btn("ghost", label, disabled, title, on_click)
+}
+
+pub fn danger_btn(
+    label: &str,
+    disabled: bool,
+    title: &str,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    btn("danger", label, disabled, title, on_click)
+}
+
+/// 无边框文字按钮（表格行内操作用）。tone："" / "accent" / "dangerish"
+pub fn text_btn(
+    label: &str,
+    tone: &str,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    rsx! {
+        button {
+            class: "btn text {tone}",
+            r#type: "button",
+            title: "{title}",
+            onclick: on_click,
+            "{label}"
+        }
+    }
+}
+
+/// 小方形图标按钮（"×" "▲" "▼"）。`tone` 可叠多个类，如 "del tone-danger"。
+pub fn icon_btn(
+    glyph: &str,
+    tone: &str,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    rsx! {
+        button {
+            class: "btn icon {tone}",
+            r#type: "button",
+            title: "{title}",
+            onclick: on_click,
+            "{glyph}"
+        }
+    }
+}
+
+/// 14×14 线性图标（按钮内用，stroke 跟随按钮文字色）。
+/// `"snip"` 裁切十字；`"tray"` 收进托盘。
+pub fn btn_icon(kind: &str) -> Element {
+    match kind {
+        "snip" => rsx! {
+            svg {
+                width: "14",
+                height: "14",
+                view_box: "0 0 14 14",
+                fill: "none",
+                stroke: "currentColor",
+                stroke_width: "1.5",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                path { d: "M4.6 1.8v7.6h7.6" }
+                path { d: "M1.8 4.6h7.6v7.6" }
+            }
+        },
+        "tray" => rsx! {
+            svg {
+                width: "14",
+                height: "14",
+                view_box: "0 0 14 14",
+                fill: "none",
+                stroke: "currentColor",
+                stroke_width: "1.5",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                path { d: "M7 1.8v5.4" }
+                path { d: "M4.8 5.2 7 7.4 9.2 5.2" }
+                path { d: "M2.2 8.4v2.3a1.2 1.2 0 0 0 1.2 1.2h7.2a1.2 1.2 0 0 0 1.2-1.2V8.4" }
+            }
+        },
+        _ => rsx! {},
+    }
+}
+
+/// 带图标的主按钮（页头主操作）：图标 + 文字，间距由 `.btn` 的 gap 控制。
+pub fn primary_icon_btn(
+    label: &str,
+    icon: &str,
+    disabled: bool,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    rsx! {
+        button {
+            class: "btn primary",
+            r#type: "button",
+            disabled: disabled,
+            title: "{title}",
+            onclick: on_click,
+            {btn_icon(icon)}
+            span { "{label}" }
+        }
+    }
+}
+
+/// 纯图标按钮（页头「收进托盘」）：22×22，图标居中，提示走 title。
+pub fn tray_btn(
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    rsx! {
+        button {
+            class: "btn icon tray",
+            r#type: "button",
+            title: "{title}",
+            onclick: on_click,
+            {btn_icon("tray")}
+        }
+    }
+}
+
+// ---------- 标签 ----------
+
+/// 胶囊标签（纯展示）。tone："" / "danger" / "ok" / "accent" / "warn"
+pub fn pill(text: &str, tone: &str) -> Element {
+    rsx! { span { class: "pill {tone}", "{text}" } }
+}
+
+/// 可切换的小按钮。tone 固定为选中态样式
+pub fn chip(
+    label: &str,
+    on: bool,
+    title: impl Into<String>,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    let title = title.into();
+    let cls = if on { "chip on" } else { "chip" };
+    rsx! {
+        button {
+            class: "{cls}",
+            r#type: "button",
+            title: "{title}",
+            onclick: on_click,
+            "{label}"
+        }
+    }
+}
+
+/// iOS 风格开关（`role=switch`，带动画）
+pub fn switch(on: bool, title: impl Into<String>, on_click: impl FnMut(MouseEvent) + 'static) -> Element {
+    let title = title.into();
+    let cls = if on { "switch on" } else { "switch" };
+    rsx! {
+        button {
+            class: "{cls}",
+            r#type: "button",
+            role: "switch",
+            aria_checked: if on { "true" } else { "false" },
+            title: "{title}",
+            onclick: on_click,
+            span { class: "knob" }
+        }
+    }
+}
+
+/// 设置项行：标题 + 说明 + 右侧开关
+pub fn switch_row(
+    title: &str,
+    desc: &str,
+    on: bool,
+    on_click: impl FnMut(MouseEvent) + 'static,
+) -> Element {
+    rsx! {
+        div { class: "switch-row",
+            div { class: "text",
+                div { class: "title", "{title}" }
+                if !desc.is_empty() {
+                    div { class: "desc", "{desc}" }
+                }
+            }
+            {switch(on, "", on_click)}
+        }
+    }
+}
+
+// ---------- 输入 ----------
+
+/// 普通输入框。`class` 追加在 `input` 之后（如 "flat"），`width` 形如 "180px"/"100%"
+pub fn input(
+    value: &str,
+    placeholder: &str,
+    class: &str,
+    width: &str,
+    on_input: impl FnMut(FormEvent) + 'static,
+) -> Element {
+    rsx! {
+        input {
+            class: "input {class}",
+            r#type: "text",
+            style: "width:{width}",
+            value: "{value}",
+            placeholder: placeholder,
+            spellcheck: "false",
+            autocomplete: "off",
+            oninput: on_input,
+        }
+    }
+}
+
+/// 带放大镜图标的搜索框
+pub fn search_input(
+    value: &str,
+    placeholder: &str,
+    width: &str,
+    on_input: impl FnMut(FormEvent) + 'static,
+) -> Element {
+    rsx! {
+        input {
+            class: "input search",
+            r#type: "text",
+            style: "width:{width}",
+            value: "{value}",
+            placeholder: placeholder,
+            spellcheck: "false",
+            autocomplete: "off",
+            oninput: on_input,
+        }
+    }
+}
+
+/// 下拉选择。options 为 (值, 显示文字)
+pub fn select(
+    value: &str,
+    options: &[(&str, &str)],
+    width: &str,
+    on_change: impl FnMut(FormEvent) + 'static,
+) -> Element {
+    rsx! {
+        select {
+            class: "input",
+            style: "width:{width}",
+            value: "{value}",
+            onchange: on_change,
+            for (val , label) in options.iter().copied() {
+                option { value: "{val}", selected: val == value, "{label}" }
+            }
+        }
+    }
+}
+
+/// 滑块（设置页阈值）
+pub fn slider(
+    value: i32,
+    min: i32,
+    max: i32,
+    disabled: bool,
+    on_input: impl FnMut(FormEvent) + 'static,
+) -> Element {
+    rsx! {
+        input {
+            r#type: "range",
+            min: "{min}",
+            max: "{max}",
+            value: "{value}",
+            disabled: disabled,
+            oninput: on_input,
+        }
+    }
+}
+
+// ---------- 表格 ----------
+
+/// 表头。cols 为 (标题, 是否居中, 响应式隐藏类)；空标题表示该列不写字。
+pub fn thead(grid: &str, cols: &[(&str, bool, &str)]) -> Element {
+    rsx! {
+        div { class: "thead {grid}",
+            for (i , (text , center , hide)) in cols.iter().enumerate() {
+                div {
+                    key: "{i}",
+                    class: "{cell_class(*center, hide)}",
+                    if !text.is_empty() {
+                        span { class: "truncate", "{text}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cell_class(center: bool, hide: &str) -> String {
+    let mut s = String::from("cell");
+    if center {
+        s.push_str(" center");
+    }
+    if !hide.is_empty() {
+        s.push(' ');
+        s.push_str(hide);
+    }
+    s
 }
 
 // ---------- 空状态 ----------
 
-pub fn empty_state(ui: &mut Ui, p: &Palette, title: &str, hint: &str) {
-    ui.add_space(28.0);
-    ui.vertical_centered(|ui| {
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(40.0, 40.0), Sense::hover());
-        let painter = ui.painter();
-        let c = rect.center();
-        painter.circle_stroke(c, 18.0, Stroke::new(1.0_f32, p.border_strong));
-        painter.circle_stroke(c, 8.0, Stroke::new(1.0_f32, p.text_faint));
-        painter.circle_filled(c, 2.0, p.text_faint);
-        ui.add_space(10.0);
-        ui.label(RichText::new(title).size(size::TEXT).strong().color(p.text_muted));
-        ui.add_space(2.0);
-        ui.add(Label::new(
-            RichText::new(hint).size(size::TEXT_S).color(p.text_faint),
-        ));
-    });
-    ui.add_space(28.0);
+/// 空状态：图标 + 标题 + 一句说明 + 可选操作按钮。
+///
+/// 图标是 32×32 内联 SVG「窗口 + 斜线」，描边取 `--text-faint`；间距按
+/// 图标→标题 12、标题→说明 6、说明→按钮 12 固定，纵向居中，最小高 220px。
+pub fn empty_state(title: &str, hint: &str, action: Option<Element>) -> Element {
+    rsx! {
+        div { class: "empty",
+            svg {
+                width: "32",
+                height: "32",
+                view_box: "0 0 32 32",
+                fill: "none",
+                stroke_width: "1.5",
+                stroke_linecap: "round",
+                stroke_linejoin: "round",
+                rect { x: "4.5", y: "7", width: "23", height: "18", rx: "2.5" }
+                path { d: "M4.5 12.2h23" }
+                path { d: "M6.6 25.4 25.4 7.6" }
+            }
+            div { class: "t", "{title}" }
+            div { class: "h", "{hint}" }
+            if let Some(a) = action {
+                {a}
+            }
+        }
+    }
 }
 
-/// 设置项行：标题 + 说明 + 右侧开关
-pub fn switch_row(ui: &mut Ui, p: &Palette, title: &str, desc: &str, on: &mut bool) -> bool {
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.set_min_height(40.0);
-        ui.vertical(|ui| {
-            ui.set_max_width(640.0);
-            ui.label(RichText::new(title).size(size::TEXT).strong().color(p.text));
-            if !desc.is_empty() {
-                ui.add_space(1.0);
-                ui.add(Label::new(
-                    RichText::new(desc).size(size::TEXT_S).color(p.text_muted),
-                ));
+// ---------- 品牌标识 ----------
+
+/// 22×22 品牌块：实色圆角底 + 白色圆环斜杠
+pub fn brand_mark() -> Element {
+    rsx! {
+        div { class: "brand-mark",
+            svg {
+                width: "14",
+                height: "14",
+                view_box: "0 0 14 14",
+                fill: "none",
+                stroke: "#ffffff",
+                stroke_width: "1.5",
+                stroke_linecap: "round",
+                circle { cx: "7", cy: "7", r: "5.5" }
+                line { x1: "3.3", y1: "10.7", x2: "10.7", y2: "3.3" }
             }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if switch(ui, p, on).clicked() {
-                changed = true;
-            }
-        });
-    });
-    changed
+        }
+    }
 }

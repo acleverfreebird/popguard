@@ -1,7 +1,16 @@
 //! 程序图标：程序化生成 64×64 的「禁止符」图标（实色圆角底 + 白色圆环斜杠）。
-//! 窗口 / 托盘共用；托盘在暂停时换用灰色底，直观区分运行状态。
+//! 托盘、窗口标题栏、任务栏共用同一份像素数据；托盘在暂停时换用灰色底。
+//!
+//! `IconImage` 是与 UI 框架无关的裸 RGBA 结构：Dioxus 侧只在启动后把它交给
+//! Win32（WM_SETICON / Shell_NotifyIcon），不依赖任何渲染库的类型。
 
-use eframe::egui::IconData;
+#[derive(Clone, Debug)]
+pub struct IconImage {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8，行序自上而下
+    pub rgba: Vec<u8>,
+}
 
 /// 有符号距离 → 覆盖率（1px 抗锯齿）
 fn cov(d: f32) -> f32 {
@@ -12,15 +21,15 @@ fn cov(d: f32) -> f32 {
 const RUN: (u8, u8, u8) = (45, 108, 200); // 运行中：克制的蓝
 const PAUSED: (u8, u8, u8) = (128, 134, 142); // 已暂停：灰
 
-pub fn app_icon() -> IconData {
+pub fn app_icon() -> IconImage {
     render(RUN)
 }
 
-pub fn paused_icon() -> IconData {
+pub fn paused_icon() -> IconImage {
     render(PAUSED)
 }
 
-fn render(bg: (u8, u8, u8)) -> IconData {
+fn render(bg: (u8, u8, u8)) -> IconImage {
     const S: u32 = 64;
     let c = S as f32 * 0.5;
     let half = S as f32 * 0.5 - 1.0; // 留 1px 透明边
@@ -60,7 +69,7 @@ fn render(bg: (u8, u8, u8)) -> IconData {
         }
     }
 
-    IconData {
+    IconImage {
         width: S,
         height: S,
         rgba,

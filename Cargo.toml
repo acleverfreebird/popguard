@@ -5,7 +5,9 @@ edition = "2021"
 description = "DeFilter - Windows 桌面弹窗拦截器"
 
 [dependencies]
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+# UI：Dioxus 桌面端（WebView2 渲染，RSX + CSS）
+dioxus = { version = "0.7.10", features = ["desktop"] }
+
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -15,17 +17,32 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_System_Threading",
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Memory",
     "Win32_Storage_FileSystem",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = "0.4"
+# 截屏预览：RGBA → PNG → data URL（WebView 里直接 <img>）
+png = "0.17"
+base64 = "0.22"
 
 [profile.release]
 opt-level = 2
 lto = "thin"
 strip = true
+
+# 本机安全软件会拦截 rfd 的构建脚本（空脚本，Windows 上不做任何事），
+# 因此改为本地 vendor 版本：去掉 build.rs，其余代码与 0.17.2 完全一致。
+[patch.crates-io]
+rfd = { path = "vendor/rfd" }
+# av-scenechange 的构建脚本只为 rav1e/AVIF 探测汇编可用性（asm_x86_64 / asm_neon），
+# 同样被执行策略拦下；本程序不使用 AVIF 编码，去掉脚本走纯 Rust 分支即可。
+av-scenechange = { path = "vendor/av-scenechange" }

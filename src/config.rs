@@ -27,6 +27,20 @@ impl Action {
             Action::Offscreen => "移出屏幕",
         }
     }
+
+    /// 稳定的机器取值：界面 `select` 的 value 用它，避免和本地化文案耦合
+    pub fn raw(self) -> &'static str {
+        match self {
+            Action::Close => "close",
+            Action::Hide => "hide",
+            Action::Minimize => "minimize",
+            Action::Offscreen => "offscreen",
+        }
+    }
+
+    pub fn from_raw(raw: &str) -> Option<Action> {
+        Action::ALL.iter().copied().find(|a| a.raw() == raw)
+    }
 }
 
 /// 匹配范围：标题 / 窗口类名 / 进程名，可多选

@@ -22,7 +22,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
-use crate::ui::icon::{app_icon, paused_icon};
+use crate::ui::icon::{app_icon, paused_icon, IconImage};
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// 另一个实例请求把主窗口叫出来（跨进程 PostMessage）
@@ -364,7 +364,7 @@ pub fn show_main() {
     }
 }
 
-/// 第二个实例调用：通知正在运行的实例自己把主窗口叫出来（egui 状态同步），
+/// 第二个实例调用：通知正在运行的实例自己把主窗口叫出来（UI 状态同步），
 /// 找不到托盘窗口时退回直接 ShowWindow。
 pub fn request_show() {
     unsafe {
@@ -378,8 +378,13 @@ pub fn request_show() {
     show_main();
 }
 
+/// 程序图标对应的 HICON（窗口标题栏 / 任务栏用，调用方不负责销毁）
+pub fn app_hicon() -> HICON {
+    make_icon(&app_icon())
+}
+
 /// 把 RGBA 像素做成 HICON：32bpp 位图做颜色层 + 单色位图做掩码
-fn make_icon(img: &eframe::egui::IconData) -> HICON {
+fn make_icon(img: &IconImage) -> HICON {
     let w = img.width as i32;
     let h = img.height as i32;
     // CreateBitmap 的 32bpp 像素在内存里是 BGRA 顺序，且位图自下而上存储
