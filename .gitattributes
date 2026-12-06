@@ -21,3 +21,6 @@
 *.ico       binary
 *.exe       binary
 *.dll       binary
+
+# 第三方源码副本：保持入库字节原样，不做换行转换
+vendor/** -text
