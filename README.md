@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/acleverfreebird/popguard/actions/workflows/ci.yml/badge.svg)](https://github.com/acleverfreebird/popguard/actions/workflows/ci.yml)
 [![Release](https://github.com/acleverfreebird/popguard/actions/workflows/release.yml/badge.svg)](https://github.com/acleverfreebird/popguard/actions/workflows/release.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Windows 桌面弹窗拦截器。常驻托盘，按规则关闭 / 隐藏那些不请自来的推广窗、资讯窗、广告窗。
 
@@ -31,6 +32,7 @@ Windows 桌面弹窗拦截器。常驻托盘，按规则关闭 / 隐藏那些不
 - [已知限制](#已知限制)
 - [开发与验证工具](#开发与验证工具)
 - [版本变更](#版本变更)
+- [许可证](#许可证)
 
 ---
 
@@ -336,6 +338,12 @@ vendor/          rfd / av-scenechange 的本地源码副本（见上文构建说
 
 ## 版本变更
 
+**0.3.1**
+
+- 补 MIT 许可证：新增 `LICENSE`，`Cargo.toml` 补齐 `license` / `repository` / `readme` / `keywords` / `categories` 元数据
+- 安装包接入许可协议页（`LicenseFile` 直接引用仓库根目录 `LICENSE`），安装目录同时落一份 `LICENSE`
+- README 增加许可证徽章与「许可证」章节
+
 **0.3.0**
 
 - 项目由 `DeFilter` 更名为 **PopGuard（弹窗守卫）**，crate / 可执行文件 / 窗口类名 / 注册表自启项 / 配置文件统一改名
@@ -352,3 +360,13 @@ vendor/          rfd / av-scenechange 的本地源码副本（见上文构建说
 **0.1.0**
 
 - 首个可用版本：全局窗口事件监听、规则判定、托盘、截屏选窗、开机自启
+
+---
+
+## 许可证
+
+本项目以 [MIT 许可证](LICENSE) 发布：可以自由使用、修改、再分发（含商业使用），再分发时保留版权声明与许可声明即可。软件按「原样」提供，不附带任何担保。
+
+版权声明：`Copyright (c) 2026 YG (GitHub: acleverfreebird)`。
+
+`vendor/` 下的 `rfd`、`av-scenechange` 是上游 crate 的本地源码副本，各自沿用上游 MIT 许可，许可证文件随副本保留（`vendor/rfd/LICENSE`、`vendor/av-scenechange/LICENSE`）；其余第三方依赖的许可声明见 `Cargo.lock` 中各 crate 的 `license` 字段。

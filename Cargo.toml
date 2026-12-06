@@ -1,9 +1,14 @@
 [package]
 name = "popguard"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "PopGuard（弹窗守卫）- Windows 桌面弹窗拦截器"
 authors = ["YG"]
+license = "MIT"
+repository = "https://github.com/acleverfreebird/popguard"
+readme = "README.md"
+keywords = ["windows", "popup", "adware", "tray"]
+categories = ["gui", "os::windows-apis"]
 
 [dependencies]
 # UI：Dioxus 桌面端（WebView2 渲染，RSX + CSS）

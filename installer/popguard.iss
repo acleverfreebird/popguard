@@ -52,6 +52,8 @@ VersionInfoProductName={#AppName}
 VersionInfoProductVersion={#AppVersion}.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} 安装程序
+; 许可协议页：直接复用仓库根目录的 LICENSE（MIT），不另存一份副本避免两处不一致
+LicenseFile=..\LICENSE
 
 [Languages]
 #ifdef WithZh
@@ -65,6 +67,7 @@ Name: "desktopicon"; Description: "创建桌面快捷方式 / Create a desktop s
 [Files]
 Source: "{#AppExe}"; DestDir: "{app}"; DestName: "popguard.exe"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\PopGuard"; Filename: "{app}\popguard.exe"
