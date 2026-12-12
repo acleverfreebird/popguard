@@ -1,6 +1,15 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+/// 单条规则的关键词 / 备注上限：超长文本会拖慢每次窗口事件的全表匹配
+const MAX_PATTERN_CHARS: usize = 512;
+const MAX_NOTE_CHARS: usize = 512;
+/// 规则条数上限：手工编辑或异常文件塞进几万条时，保证每次事件扫描有上界
+const MAX_RULES: usize = 2048;
+/// 启发式阈值合法区间（界面滑杆是 2~12，这里放宽但拒绝 0 / 负数）
+const THRESHOLD_RANGE: std::ops::RangeInclusive<i32> = 1..=100;
 
 /// 命中后对窗口执行的动作
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
@@ -134,10 +143,11 @@ impl Rule {
 }
 
 /// 界面主题
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Theme {
     /// 跟随系统（读取 HKCU\...\Personalize\AppsUseLightTheme）
+    #[default]
     System,
     Light,
     Dark,
@@ -150,12 +160,6 @@ impl Theme {
             Theme::Light => false,
             Theme::Dark => true,
         }
-    }
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Theme::System
     }
 }
 
@@ -174,6 +178,17 @@ pub struct Config {
     pub theme: Theme,
     /// 关闭主窗口时最小化到托盘而不是退出
     pub close_to_tray: bool,
+    /// 桌面悬浮条（可选）：常驻屏幕边缘的小横条。默认关闭——
+    /// 常用的暂停 / 设置已经做成托盘图标，收在系统溢出面板里
+    pub dock_visible: bool,
+    /// 悬浮条在鼠标离开后自动缩进屏幕边缘
+    pub dock_auto_hide: bool,
+    /// 启动后自动检查新版本（每 24 小时最多一次）
+    pub auto_update_check: bool,
+    /// 发现新版本后自动下载（安装仍需用户确认）
+    pub auto_update_download: bool,
+    /// 上次检查更新的时间（unix 秒，0 = 从未检查）
+    pub last_update_check: i64,
 }
 
 impl Default for Config {
@@ -223,15 +238,64 @@ impl Default for Config {
             ],
             theme: Theme::System,
             close_to_tray: true,
+            dock_visible: false,
+            dock_auto_hide: true,
+            auto_update_check: true,
+            auto_update_download: false,
+            last_update_check: 0,
         }
     }
 }
 
+impl Config {
+    /// 收敛来自磁盘 / 手工编辑的异常值。
+    ///
+    /// 规则文件是用户可以随手编辑的明文 JSON，这里必须假设它可能被写坏：
+    /// 阈值越界会让启发式「命中一切」，几万条规则或超长关键词会让每次窗口
+    /// 事件的全表匹配退化。修正只做有界截断与钳制，不删除用户的规则。
+    pub fn sanitize(&mut self) {
+        if !THRESHOLD_RANGE.contains(&self.heuristic_threshold) {
+            self.heuristic_threshold = self
+                .heuristic_threshold
+                .clamp(*THRESHOLD_RANGE.start(), *THRESHOLD_RANGE.end());
+        }
+        if self.rules.len() > MAX_RULES {
+            self.rules.truncate(MAX_RULES);
+        }
+        for rule in &mut self.rules {
+            rule.pattern = bounded_text(&rule.pattern, MAX_PATTERN_CHARS);
+            rule.note = bounded_text(&rule.note, MAX_NOTE_CHARS);
+        }
+    }
+}
+
+/// 去首尾空白 + 按字符截断（不切断 UTF-8 / 代理对）
+fn bounded_text(s: &str, max_chars: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max_chars {
+        t.to_string()
+    } else {
+        t.chars().take(max_chars).collect()
+    }
+}
+
 /// 支持 `*` `?` 通配符；无通配符时按子串匹配（不区分大小写）
+///
+/// 纯 ASCII 走零分配快路径：窗口类名 / 进程名几乎都是 ASCII，而每次窗口事件
+/// 都要对每条规则比对字段，任何一次 `to_lowercase()` 的堆分配都会被放大成
+/// 每秒几百次的分配压力。含非 ASCII 时仍退回小写化比较，语义与原来一致。
 pub fn pattern_match(pattern: &str, haystack: &str) -> bool {
     let p = pattern.trim();
     if p.is_empty() || haystack.is_empty() {
         return false;
+    }
+    if p.is_ascii() && haystack.is_ascii() {
+        let (pb, hb) = (p.as_bytes(), haystack.as_bytes());
+        return if p.contains(['*', '?']) {
+            wildcard_bytes(pb, hb)
+        } else {
+            contains_ignore_ascii(hb, pb)
+        };
     }
     let p = p.to_lowercase();
     let h = haystack.to_lowercase();
@@ -240,6 +304,42 @@ pub fn pattern_match(pattern: &str, haystack: &str) -> bool {
     } else {
         h.contains(&p)
     }
+}
+
+/// 不区分 ASCII 大小写的子串查找（不分配）
+fn contains_ignore_ascii(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// `*` / `?` 通配匹配的字节版：只用于「模式与目标都是 ASCII」的快路径，
+/// 此时一个字节恰好等于一个字符，与字符版语义完全相同。
+fn wildcard_bytes(p: &[u8], h: &[u8]) -> bool {
+    let (mut pi, mut hi) = (0usize, 0usize);
+    let (mut star, mut mark) = (usize::MAX, 0usize);
+    while hi < h.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&h[hi])) {
+            pi += 1;
+            hi += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = pi;
+            mark = hi;
+            pi += 1;
+        } else if star != usize::MAX {
+            pi = star + 1;
+            mark += 1;
+            hi = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn wildcard(p: &str, h: &str) -> bool {
@@ -328,18 +428,77 @@ pub fn load(path: &PathBuf) -> Config {
         // 容忍记事本 / PowerShell 写入的 UTF-8 BOM
         Ok(text) => {
             let text = text.trim_start_matches('\u{feff}');
-            serde_json::from_str(text).unwrap_or_else(|e| {
-                eprintln!("配置解析失败，使用默认配置: {e}");
-                Config::default()
-            })
+            match serde_json::from_str::<Config>(text) {
+                Ok(mut cfg) => {
+                    cfg.sanitize();
+                    cfg
+                }
+                Err(e) => {
+                    eprintln!("配置解析失败，使用默认配置: {e}");
+                    // 坏文件留一份副本再继续：直接用默认配置覆盖写盘会丢掉用户手工改的内容
+                    backup_broken_config(path);
+                    Config::default()
+                }
+            }
         }
-        Err(_) => Config::default(),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("读取配置失败（{}）：{e}", path.display());
+            }
+            Config::default()
+        }
     }
 }
 
-pub fn save(path: &PathBuf, cfg: &Config) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(cfg).unwrap_or_default();
-    fs::write(path, text)
+/// 把解析失败的配置另存为 `<原名>.broken`，方便用户手工找回规则
+fn backup_broken_config(path: &Path) {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".broken");
+    let dest = PathBuf::from(name);
+    if fs::copy(path, &dest).is_ok() {
+        eprintln!("已备份损坏的配置到 {}", dest.display());
+    }
+}
+
+/// 落盘：先写临时文件并 flush，再原子替换正式文件。
+///
+/// 直接 `fs::write` 会先截断目标文件，进程在写入中途被结束（关机 / 杀软结束进程）
+/// 就会留下半截 JSON，下次启动只能回退默认配置。这里用「临时文件 + rename」，
+/// 任何时刻磁盘上的正式配置要么是旧版本、要么是新版本，不会是半截。
+pub fn save(path: &PathBuf, cfg: &Config) -> io::Result<()> {
+    let text = serde_json::to_string_pretty(cfg)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let _ = fs::create_dir_all(dir);
+    }
+    let tmp = sibling(path, ".tmp");
+    {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+    }
+    // 保留上一份成功配置，最坏情况下用户还能手工回滚
+    if path.exists() {
+        let _ = fs::copy(path, sibling(path, ".bak"));
+    }
+    match fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            // 极少数环境（跨卷 / 被安全软件短暂锁住）rename 失败：退回直接覆盖
+            let res = fs::write(path, text.as_bytes());
+            let _ = fs::remove_file(&tmp);
+            if res.is_err() {
+                eprintln!("配置保存失败（{}）：rename: {e}", path.display());
+            }
+            res
+        }
+    }
+}
+
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 #[cfg(test)]
@@ -419,5 +578,90 @@ mod tests {
         assert_eq!(tray.kind, RuleKind::White);
         assert!(tray.scope.class);
         assert!(!tray.scope.title);
+    }
+
+    #[test]
+    fn sanitize_clamps_threshold_and_truncates_fields() {
+        let mut cfg = Config {
+            heuristic_threshold: -7,
+            rules: vec![Rule::new(
+                RuleKind::Black,
+                "长".repeat(MAX_PATTERN_CHARS + 40),
+                Scope::ALL,
+                Action::Close,
+            )],
+            ..Config::default()
+        };
+        cfg.rules[0].note = "注".repeat(MAX_NOTE_CHARS + 10);
+        cfg.sanitize();
+        assert_eq!(cfg.heuristic_threshold, 1);
+        assert_eq!(cfg.rules[0].pattern.chars().count(), MAX_PATTERN_CHARS);
+        assert_eq!(cfg.rules[0].note.chars().count(), MAX_NOTE_CHARS);
+
+        cfg.heuristic_threshold = 10_000;
+        cfg.sanitize();
+        assert_eq!(cfg.heuristic_threshold, 100);
+    }
+
+    #[test]
+    fn sanitize_caps_rule_count() {
+        let mut cfg = Config {
+            rules: (0..MAX_RULES + 64)
+                .map(|i| Rule::new(RuleKind::Black, format!("r{i}"), Scope::ALL, Action::Close))
+                .collect(),
+            ..Config::default()
+        };
+        cfg.sanitize();
+        assert_eq!(cfg.rules.len(), MAX_RULES);
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_like_lowercase_path() {
+        // ASCII：零分配快路径
+        assert!(pattern_match("CLOUDMUSIC.EXE", "cloudmusic.exe"));
+        assert!(pattern_match("*.EXE", "CloudMusic.EXE"));
+        assert!(pattern_match("c?oud*", "CLOUDMUSIC.EXE"));
+        // 非 ASCII：小写化回退路径
+        assert!(pattern_match("*广告*", "右下角广告弹窗"));
+        assert!(pattern_match("广告弹窗", "【广告弹窗】今日推荐"));
+    }
+
+    #[test]
+    fn save_and_load_round_trip_is_atomic() {
+        let dir = std::env::temp_dir().join(format!("popguard-cfg-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut cfg = Config {
+            heuristic_threshold: 9,
+            ..Config::default()
+        };
+        cfg.rules.truncate(1);
+
+        save(&path, &cfg).expect("首次保存");
+        let loaded = load(&path);
+        assert_eq!(loaded.heuristic_threshold, 9);
+        assert_eq!(loaded.rules.len(), 1);
+
+        // 第二次保存应留下 .bak，且正式文件保持可解析
+        save(&path, &cfg).expect("再次保存");
+        assert!(dir.join("config.json.bak").exists());
+        assert!(serde_json::from_str::<Config>(&fs::read_to_string(&path).unwrap()).is_ok());
+        assert!(!dir.join("config.json.tmp").exists(), "临时文件不应残留");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_and_falls_back_to_default() {
+        let dir = std::env::temp_dir().join(format!("popguard-bad-cfg-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{ this is not json").unwrap();
+
+        let cfg = load(&path);
+        assert!(cfg.intercept_enabled, "坏文件应回退到默认配置");
+        assert!(dir.join("config.json.broken").exists(), "坏文件应留副本");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -18,7 +18,7 @@ mod logs;
 mod rules;
 mod scan;
 mod settings;
-mod theme;
+pub(crate) mod theme;
 mod widgets;
 
 use std::path::PathBuf;
@@ -32,6 +32,7 @@ use dioxus::prelude::*;
 use crate::config::{self, Action, Config, Rule, RuleKind, Scope, Theme};
 use crate::snip::{self, Outcome};
 use crate::tray::{self, TrayCmd};
+use crate::update::{self, Phase};
 use crate::win::{self, LogItem, Shared};
 
 // ---------- 进程级上下文 ----------
@@ -54,6 +55,9 @@ pub fn install_ctx(ctx: AppCtx) {
 pub(crate) fn ctx() -> &'static AppCtx {
     CTX.get().expect("AppCtx 未初始化")
 }
+
+/// 日志保留上限：界面只展示最近 600 条，内存与渲染成本都按这个上界控制
+const MAX_LOGS: usize = 600;
 
 // ---------- 页签 ----------
 
@@ -237,6 +241,14 @@ pub struct Store {
     pub visible: Signal<bool>,
     pub hide_by_app: Signal<bool>,
     pub tip_state: Signal<(u64, bool)>,
+    // 自动更新
+    pub upd: Signal<update::View>,
+    /// 本进程启动时刻：自动检查要等界面稳定几秒再发起
+    pub boot_at: Signal<Instant>,
+    /// 本进程已发起过自动检查（只发起一次）
+    pub auto_checked: Signal<bool>,
+    /// 已提示过的更新事件 key（避免同一版本反复弹提示）
+    pub upd_note: Signal<String>,
     // 截屏确认卡片
     pub pick: Signal<Option<PickTarget>>,
     pub pick_basis: Signal<PickBasis>,
@@ -312,6 +324,10 @@ signal_getters! {
     visible: bool,
     hide_by_app: bool,
     tip_state: (u64, bool),
+    upd: update::View,
+    boot_at: Instant,
+    auto_checked: bool,
+    upd_note: String,
     pick: Option<PickTarget>,
     pick_basis: PickBasis,
     pick_pattern: String,
@@ -323,7 +339,9 @@ impl Store {
     // ---------- 基础操作 ----------
 
     pub fn touch(&self) {
-        let snapshot = self.cfg();
+        let mut snapshot = self.cfg();
+        // 界面输入可以粘贴超长文本：交给后台匹配 / 落盘的副本先收敛一次
+        snapshot.sanitize();
         ctx().shared.set_config(snapshot);
         self.dirty_at.put(Some(Instant::now()));
     }
@@ -343,6 +361,7 @@ impl Store {
         self.cfg.edit(|c| c.intercept_enabled = now);
         ctx().shared.paused.store(false, Ordering::Relaxed);
         self.touch();
+        crate::dock::refresh();
         self.notify(if now {
             "已启用拦截"
         } else {
@@ -350,11 +369,31 @@ impl Store {
         });
     }
 
+    /// 显示 / 隐藏桌面悬浮条
+    pub fn toggle_dock(&self) {
+        let now = !self.cfg().dock_visible;
+        self.cfg.edit(|c| c.dock_visible = now);
+        self.touch();
+        crate::dock::refresh();
+        self.notify(if now {
+            "悬浮条已显示"
+        } else {
+            "悬浮条已隐藏，可在设置 → 外观里重新打开"
+        });
+    }
+
     fn save_now(&self) {
-        let cfg = self.cfg();
+        let mut cfg = self.cfg();
+        cfg.sanitize();
         match config::save(&ctx().path, &cfg) {
             Ok(_) => self.dirty_at.put(None),
-            Err(e) => self.notify(format!("配置保存失败：{e}")),
+            Err(e) => {
+                // 保留「未保存」状态，但把重试时间往后推 2 秒：
+                // 否则配置文件被占用 / 目录只读时，tick 每 150ms 就会重试并刷一次提示
+                self.dirty_at
+                    .put(Some(Instant::now() + Duration::from_secs(2)));
+                self.set_status(format!("配置保存失败：{e}"));
+            }
         }
     }
 
@@ -418,6 +457,17 @@ impl Store {
                     refocus();
                 }
                 TrayCmd::ToggleIntercept => self.toggle_intercept(),
+                TrayCmd::ShowSettings => {
+                    win::show_main_window();
+                    self.visible.put(true);
+                    self.tab.put(Tab::Settings);
+                    refocus();
+                }
+                TrayCmd::ToggleDock => self.toggle_dock(),
+                TrayCmd::CheckUpdate => {
+                    self.tab.put(Tab::Settings);
+                    self.check_update();
+                }
                 TrayCmd::Exit => self.quit(),
             }
         }
@@ -445,6 +495,123 @@ impl Store {
             env!("CARGO_PKG_VERSION")
         ));
         tray::set_paused(paused);
+    }
+
+    // ---------- 自动更新 ----------
+
+    /// 手动检查（设置页按钮 / 托盘菜单 / 关于里的入口都走这里）
+    pub fn check_update(&self) {
+        self.auto_checked.put(true);
+        if update::is_busy() {
+            self.notify("更新任务正在进行中，请稍候");
+            return;
+        }
+        self.set_status("正在检查新版本…");
+        update::check_async();
+    }
+
+    /// 下载已确认的新版本
+    pub fn download_update(&self) {
+        if update::is_busy() {
+            self.notify("更新任务正在进行中，请稍候");
+            return;
+        }
+        if self.upd().latest.is_none() {
+            self.check_update();
+            return;
+        }
+        self.set_status("正在下载新版本…");
+        update::download_async();
+    }
+
+    /// 装已下载的更新：先落盘配置，再交给安装包 / 替换脚本，本进程立即退出
+    pub fn install_update(&self) {
+        if self.dirty_at().is_some() {
+            self.save_now();
+            // 配置没写成功就退出 = 用户最近的设置直接丢失，宁可不装
+            if self.dirty_at().is_some() {
+                self.notify("配置保存失败，已取消安装；请检查配置文件权限后重试");
+                return;
+            }
+        }
+        match update::apply() {
+            Ok(()) => {
+                tray::exit_acked();
+                tray::remove();
+                std::process::exit(0)
+            }
+            Err(e) => self.notify(format!("安装失败：{e}")),
+        }
+    }
+
+    pub fn open_releases(&self) {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(update::RELEASES_PAGE)
+            .spawn();
+    }
+
+    /// 更新相关的周期调度：自动检查（启动 4 秒后、24 小时内最多一次）、
+    /// 自动下载、记录检查时间、发现新版本时提示一次。
+    fn schedule_update(&self, v: &update::View) {
+        let cfg = self.cfg();
+
+        // 自动检查
+        if cfg.auto_update_check
+            && !self.auto_checked()
+            && !update::is_busy()
+            && self.boot_at().elapsed() >= Duration::from_secs(4)
+        {
+            let now = update::now_secs();
+            let due = cfg.last_update_check <= 0
+                || now.saturating_sub(cfg.last_update_check) >= update::CHECK_INTERVAL_SECS;
+            if due {
+                self.auto_checked.put(true);
+                update::check_async();
+            }
+        }
+
+        // 自动下载：只在「发现新版本且还没下载」时触发一次；下载失败会落到 Failed，不会重试
+        if cfg.auto_update_download
+            && v.phase == Phase::Available
+            && v.ready_path.is_none()
+            && !update::is_busy()
+        {
+            update::download_async();
+        }
+
+        // 检查时间回写配置（同一秒内只写一次，避免反复 touch）
+        if v.checked_at > cfg.last_update_check && !update::is_busy() {
+            self.cfg.edit(|c| c.last_update_check = v.checked_at);
+            self.touch();
+        }
+
+        // 新版本 / 下载完成各提示一次
+        if let Some(rel) = &v.latest {
+            let key = match &v.phase {
+                Phase::Available => format!("new-{}", rel.version),
+                Phase::Ready => format!("ready-{}", rel.version),
+                _ => String::new(),
+            };
+            if !key.is_empty() && self.upd_note() != key {
+                self.upd_note.put(key);
+                if v.phase == Phase::Ready {
+                    self.notify(format!(
+                        "PopGuard {} 已下载，点「立即重启并安装」完成更新",
+                        rel.version
+                    ));
+                    tray::balloon(
+                        &format!("PopGuard {} 已下载", rel.version),
+                        "打开主界面 → 设置 → 更新，点「立即重启并安装」。",
+                    );
+                } else {
+                    self.notify(format!("发现新版本 {}", rel.version));
+                    tray::balloon(
+                        &format!("PopGuard {} 可用", rel.version),
+                        "打开主界面 → 设置 → 更新，可下载并安装。",
+                    );
+                }
+            }
+        }
     }
 
     // ---------- 截屏选窗 ----------
@@ -508,11 +675,21 @@ impl Store {
         let basis = self.pick_basis();
         let action = self.pick_action();
         let act_now = self.pick_act();
-        self.cfg.edit(|c| {
-            c.rules
-                .push(Rule::new(RuleKind::Black, pattern, basis.scope(), action));
+        let scope = basis.scope();
+        // 重复点「添加规则」/ 重复截同一窗口时不要堆出一模一样的规则
+        let exists = self.cfg().rules.iter().any(|r| {
+            r.kind == RuleKind::Black
+                && r.scope == scope
+                && r.action == action
+                && r.pattern.eq_ignore_ascii_case(&pattern)
         });
-        self.touch();
+        if !exists {
+            self.cfg.edit(|c| {
+                c.rules
+                    .push(Rule::new(RuleKind::Black, pattern, scope, action))
+            });
+            self.touch();
+        }
         if act_now {
             win::perform_async(&target.info, action);
         }
@@ -521,7 +698,11 @@ impl Store {
         self.tab.put(Tab::Rules);
         let what = basis.label();
         let base = basis.value(&target.info);
-        self.notify(format!("已按{what}「{base}」添加规则"));
+        if exists {
+            self.notify(format!("{what}「{base}」的规则已存在"));
+        } else {
+            self.notify(format!("已按{what}「{base}」添加规则"));
+        }
     }
 
     /// 不建规则，只对当前窗口执行一次动作
@@ -560,12 +741,13 @@ impl Store {
             }
         }
         if !fresh.is_empty() {
+            // 新记录整体插到最前面。以前是逐条 insert(0)，一批 N 条就要搬动 N 次已有元素；
+            // 现在是「先反转、再一次性 splice」，O(N + 旧长度)。
+            fresh.reverse();
             self.logs.edit(|v| {
-                for it in fresh.drain(..) {
-                    v.insert(0, it);
-                }
-                if v.len() > 600 {
-                    v.truncate(600);
+                v.splice(0..0, fresh);
+                if v.len() > MAX_LOGS {
+                    v.truncate(MAX_LOGS);
                 }
             });
         }
@@ -614,10 +796,17 @@ impl Store {
         // 5) 托盘提示
         self.sync_tray();
 
-        // 6) 关闭窗口后的行为
+        // 6) 自动更新：进度同步 + 自动检查 / 自动下载 / 提示
+        let upd = update::snapshot();
+        if upd != self.upd() {
+            self.upd.put(upd.clone());
+        }
+        self.schedule_update(&upd);
+
+        // 7) 关闭窗口后的行为
         self.watch_visibility();
 
-        // 7) 过期清理
+        // 8) 过期清理
         if let Some((_, t0)) = self.toast() {
             if t0.elapsed() > Duration::from_millis(2400) {
                 self.toast.put(None);
@@ -721,6 +910,10 @@ pub fn App() -> Element {
         pick_pattern: use_signal(String::new),
         pick_action: use_signal(|| Action::Close),
         pick_act: use_signal(|| true),
+        upd: use_signal(update::snapshot),
+        boot_at: use_signal(Instant::now),
+        auto_checked: use_signal(|| false),
+        upd_note: use_signal(String::new),
     };
     use_context_provider(|| store);
 
@@ -728,6 +921,8 @@ pub fn App() -> Element {
     let css = use_hook(theme::stylesheet);
     // 截图线程完成后轻推界面重绘（tick 也会在一个轮询周期内取到结果）
     use_hook(|| snip::set_wake(win::nudge_ui));
+    // 更新线程（检查 / 下载）有进展时同样立刻叫醒界面
+    use_hook(|| update::set_wake(win::nudge_ui));
 
     // 首帧副作用：窗口图标、跨进程标记、静默启动、键盘焦点
     use_effect(move || {

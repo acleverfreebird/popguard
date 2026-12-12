@@ -116,6 +116,19 @@ jobs:
           if (Test-Path $uninst) { Start-Process $uninst -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES" -Wait }
           Write-Host ("安装包 = {0}（{1:N0} 字节）" -f $setup.Name, $setup.Length)
 
+      - name: 生成校验和（自动更新用）
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $files = @(Get-ChildItem "dist\PopGuard-Setup-*-x64.exe", "dist\PopGuard-*-portable.exe")
+          if ($files.Count -eq 0) { throw "dist 里没有可校验的产物" }
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($f.Name)"
+          }
+          Set-Content -Path "dist\SHA256SUMS.txt" -Value $lines -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
       - name: 上传安装包产物
         uses: actions/upload-artifact@v4
         with:
@@ -123,6 +136,7 @@ jobs:
           path: |
             dist/PopGuard-Setup-*-x64.exe
             dist/PopGuard-*-portable.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
 
@@ -134,12 +148,13 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ steps.ver.outputs.tag }}"
+          files="dist/PopGuard-Setup-*-x64.exe dist/PopGuard-*-portable.exe dist/SHA256SUMS.txt"
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/PopGuard-Setup-*-x64.exe dist/PopGuard-*-portable.exe --clobber
+            gh release upload "$tag" $files --clobber
             echo "已追加到既有 Release $tag"
           else
-            gh release create "$tag" dist/PopGuard-Setup-*-x64.exe dist/PopGuard-*-portable.exe \
+            gh release create "$tag" $files \
               --title "PopGuard ${tag#v}" \
-              --notes "PopGuard ${tag#v}：Windows 桌面弹窗拦截器。安装包装到当前用户目录，不需要管理员权限，支持静默安装（/VERYSILENT）；另附免安装绿色版。" \
+              --notes "PopGuard ${tag#v}：Windows 桌面弹窗拦截器。安装包装到当前用户目录，不需要管理员权限，支持静默安装（/VERYSILENT）；另附免安装绿色版与 SHA256SUMS.txt（程序内自动更新会校验）。" \
               --verify-tag
           fi

@@ -1,6 +1,6 @@
 [package]
 name = "popguard"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "PopGuard（弹窗守卫）- Windows 桌面弹窗拦截器"
 authors = ["YG"]
@@ -32,6 +32,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Ole",
     "Win32_System_Memory",
     "Win32_Storage_FileSystem",
+    # 自动更新：GET GitHub Release（系统自带 winhttp.dll，不引入额外 HTTP 依赖）
+    "Win32_Networking_WinHttp",
 ] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

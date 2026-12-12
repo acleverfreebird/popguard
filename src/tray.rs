@@ -19,22 +19,31 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, FindWindowW, GetCursorPos, PostMessageW, RegisterClassExW, SetForegroundWindow,
-    ShowWindow, HICON, ICONINFO, MF_SEPARATOR, MF_STRING, SW_SHOW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSEXW,
+    DestroyMenu, FindWindowW, GetCursorPos, PostMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SetForegroundWindow, ShowWindow, HICON, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING, SW_SHOW,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP,
+    WNDCLASSEXW,
 };
 
-use crate::ui::icon::{app_icon, paused_icon, IconImage};
+use crate::ui::icon::{app_icon, paused_icon, toggle_icon, tune_icon, IconImage};
 
 const WM_TRAY: u32 = WM_APP + 1;
 /// 另一个实例请求把主窗口叫出来（跨进程 PostMessage）
 const WM_TRAY_SHOW: u32 = WM_APP + 2;
 const TRAY_CLASS: &str = "PopGuardTrayWindow";
-const TRAY_ID: u32 = 1;
+/// 三个托盘图标：品牌（打开主界面）· 拦截开关 · 设置。
+/// 用独立图标而不是只留一个，是因为它们默认收在 Win11 的溢出面板里，
+/// 展开面板就能一键暂停/进设置，不必先打开主界面。
+const ICON_MAIN: u32 = 1;
+const ICON_TOGGLE: u32 = 2;
+const ICON_SETTINGS: u32 = 3;
+const ICON_IDS: [u32; 3] = [ICON_MAIN, ICON_TOGGLE, ICON_SETTINGS];
 const MENU_SHOW: usize = 1;
 const MENU_TOGGLE: usize = 2;
 const MENU_SNIP: usize = 3;
-const MENU_EXIT: usize = 4;
+const MENU_UPDATE: usize = 4;
+const MENU_EXIT: usize = 5;
+const MENU_DOCK: usize = 6;
 
 /// 托盘 → UI 的命令
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,12 +52,20 @@ pub enum TrayCmd {
     Show,
     /// 暂停 / 恢复拦截
     ToggleIntercept,
+    /// 打开「设置」页（悬浮条的滑杆按钮走这条）
+    ShowSettings,
+    /// 显示 / 隐藏桌面悬浮条
+    ToggleDock,
+    /// 打开「设置 → 更新」并立即检查新版本
+    CheckUpdate,
     Exit,
 }
 
 static QUEUE: Mutex<VecDeque<TrayCmd>> = Mutex::new(VecDeque::new());
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
+static TOGGLE_ICON: AtomicIsize = AtomicIsize::new(0);
+static SETTINGS_ICON: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static EXIT_ACKED: AtomicBool = AtomicBool::new(false);
 
@@ -57,15 +74,23 @@ fn wide_z(s: &str) -> Vec<u16> {
 }
 
 fn copy_wide(dst: &mut [u16], s: &str) {
-    let n = dst.len() - 1;
-    for (i, u) in s
-        .encode_utf16()
-        .take(n)
-        .chain(std::iter::once(0))
-        .enumerate()
-    {
-        dst[i] = u;
+    if dst.is_empty() {
+        return;
     }
+    let cap = dst.len() - 1;
+    let mut n = 0usize;
+    for u in s.encode_utf16() {
+        if n >= cap {
+            break;
+        }
+        // 截断点落在代理对中间会留下半个字符：Win32 拿到的就是非法 UTF-16
+        if (0xD800..=0xDBFF).contains(&u) && n + 1 >= cap {
+            break;
+        }
+        dst[n] = u;
+        n += 1;
+    }
+    dst[n] = 0;
 }
 
 pub fn push(cmd: TrayCmd) {
@@ -94,6 +119,11 @@ pub fn exit_acked() {
 pub fn request_exit() {
     EXIT_ACKED.store(false, Ordering::Relaxed);
     push(TrayCmd::Exit);
+    // 托盘菜单 / 关闭键 / 热键都可能重复触发退出：兜底线程只起一个
+    static PENDING: AtomicBool = AtomicBool::new(false);
+    if PENDING.swap(true, Ordering::Relaxed) {
+        return;
+    }
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_millis(1500));
         if !EXIT_ACKED.load(Ordering::Relaxed) {
@@ -146,26 +176,60 @@ pub fn start() -> bool {
         let icon = make_icon(&app_icon());
         TRAY_HWND.store(hwnd as isize, Ordering::Relaxed);
         TRAY_ICON.store(icon as isize, Ordering::Relaxed);
+        TOGGLE_ICON.store(make_icon(&toggle_icon(false)) as isize, Ordering::Relaxed);
+        SETTINGS_ICON.store(make_icon(&tune_icon()) as isize, Ordering::Relaxed);
 
-        // Win11 默认把新图标收进溢出区：先把本程序的条目设为"常驻显示"再注册
-        promote();
-        let ok = add_icon();
-        // Explorer 在图标注册后才会写入偏好条目，稍后再查一次；若有改动就重注册使其立即生效
+        // 三个图标一律留在 Win11 的溢出面板里（不提升到任务栏常驻）。
+        // Explorer 只有在图标注册之后才会写偏好条目，所以先注册、稍后再把
+        // IsPromoted 改回 0，并重注册一次让它立即挪进面板。
+        let ok = add_icons();
         std::thread::spawn(|| {
             std::thread::sleep(std::time::Duration::from_millis(2500));
             if tray_hwnd().is_null() {
                 return;
             }
-            if promote() {
-                remove_icon();
-                add_icon();
+            if demote() {
+                remove_icons();
+                add_icons();
             }
         });
         ok
     }
 }
 
-unsafe fn add_icon() -> bool {
+fn icon_for(id: u32) -> HICON {
+    let slot = match id {
+        ICON_TOGGLE => &TOGGLE_ICON,
+        ICON_SETTINGS => &SETTINGS_ICON,
+        _ => &TRAY_ICON,
+    };
+    slot.load(Ordering::Relaxed) as HICON
+}
+
+/// 每个图标的悬停提示
+fn tip_for(id: u32) -> String {
+    match id {
+        ICON_TOGGLE => {
+            if PAUSED.load(Ordering::Relaxed) {
+                "PopGuard · 点一下恢复拦截".into()
+            } else {
+                "PopGuard · 点一下暂停拦截".into()
+            }
+        }
+        ICON_SETTINGS => "PopGuard 设置".into(),
+        _ => tip_now(),
+    }
+}
+
+unsafe fn add_icons() -> bool {
+    let mut ok = true;
+    for id in ICON_IDS {
+        ok &= add_one(id);
+    }
+    ok
+}
+
+unsafe fn add_one(id: u32) -> bool {
     let hwnd = tray_hwnd();
     if hwnd.is_null() {
         return false;
@@ -173,27 +237,38 @@ unsafe fn add_icon() -> bool {
     let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
-    nid.uID = TRAY_ID;
+    nid.uID = id;
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
-    nid.hIcon = TRAY_ICON.load(Ordering::Relaxed) as HICON;
+    nid.hIcon = icon_for(id);
     {
-        let t = tip_now();
+        let t = tip_for(id);
         copy_wide(&mut nid.szTip, &t);
     }
-    Shell_NotifyIconW(NIM_ADD, &nid) != 0
+    // 开机时任务栏可能还没就绪，Shell_NotifyIcon 会失败：短暂重试几次
+    for attempt in 0..3 {
+        if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
+    false
 }
 
-unsafe fn remove_icon() {
+unsafe fn remove_icons() {
     let hwnd = tray_hwnd();
     if hwnd.is_null() {
         return;
     }
-    let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
-    nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-    nid.hWnd = hwnd;
-    nid.uID = TRAY_ID;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    for id in ICON_IDS {
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = id;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
 }
 
 /// 当前悬停提示（暂停状态会变）
@@ -205,10 +280,11 @@ fn tip_now() -> String {
     }
 }
 
-/// 把本程序的托盘图标设为「常驻显示」（等价于设置 → 任务栏 → 其他系统托盘图标 打开开关）。
-/// Explorer 为每个图标在 `HKCU\Control Panel\NotifyIconSettings\<id>` 存一条偏好，
-/// 以可执行文件路径 + UID 识别。返回 true 表示本次修改了偏好（需重注册图标才生效）。
-fn promote() -> bool {
+/// 把本程序的托盘图标从「常驻显示」改回「收进溢出面板」，也就是设置 → 任务栏 →
+/// 其他系统托盘图标 里的开关拨到关。Explorer 为每个图标在
+/// `HKCU\Control Panel\NotifyIconSettings\<id>` 存一条偏好，以可执行文件路径 + UID 识别。
+/// 返回 true 表示本次修改了偏好（需重注册图标才生效）。
+fn demote() -> bool {
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
         HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_SZ,
@@ -309,16 +385,15 @@ fn promote() -> bool {
                 continue;
             }
             let sub = &name[..len as usize];
-            let is_ours = dw(root, sub, &uid_val) == Some(TRAY_ID)
-                && sz(root, sub, &name_val)
-                    .map(|p| p.to_lowercase())
-                    .map_or(false, |p| {
-                        p == exe || p.ends_with(&format!("\\{}", file)) || p.ends_with(&file)
-                    });
+            let is_ours = dw(root, sub, &uid_val).is_some_and(|u| ICON_IDS.contains(&u))
+                && sz(root, sub, &name_val).is_some_and(|p| {
+                    let p = p.to_lowercase();
+                    p == exe || p.ends_with(&format!("\\{}", file)) || p.ends_with(&file)
+                });
             if !is_ours {
                 continue;
             }
-            if dw(root, sub, &prom_val) != Some(1) && set_dword(root, sub, &prom_val, 1) {
+            if dw(root, sub, &prom_val) != Some(0) && set_dword(root, sub, &prom_val, 0) {
                 changed = true;
             }
         }
@@ -334,12 +409,23 @@ pub fn remove() {
         return;
     }
     unsafe {
-        remove_icon();
-        let icon = TRAY_ICON.swap(0, Ordering::Relaxed) as HICON;
-        if !icon.is_null() {
-            DestroyIcon(icon);
+        remove_icons();
+        for slot in [&TRAY_ICON, &TOGGLE_ICON, &SETTINGS_ICON] {
+            let icon = slot.swap(0, Ordering::Relaxed) as HICON;
+            if !icon.is_null() {
+                DestroyIcon(icon);
+            }
         }
     }
+    // 句柄已失效：后续 set_tip / balloon / modify 不应再往死窗口发消息
+    TRAY_HWND.store(0, Ordering::Relaxed);
+}
+
+/// Explorer 重启后广播的 "TaskbarCreated"：托盘图标会随任务栏一起消失，
+/// 收到后必须重新注册，否则程序还在跑但用户再也点不到托盘。
+fn taskbar_created_message() -> u32 {
+    static M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *M.get_or_init(|| unsafe { RegisterWindowMessageW(wide_z("TaskbarCreated").as_ptr()) })
 }
 
 fn tray_hwnd() -> HWND {
@@ -347,6 +433,10 @@ fn tray_hwnd() -> HWND {
 }
 
 fn modify(f: impl FnOnce(&mut NOTIFYICONDATAW)) {
+    modify_id(ICON_MAIN, f);
+}
+
+fn modify_id(id: u32, f: impl FnOnce(&mut NOTIFYICONDATAW)) {
     let hwnd = tray_hwnd();
     if hwnd.is_null() {
         return;
@@ -355,7 +445,7 @@ fn modify(f: impl FnOnce(&mut NOTIFYICONDATAW)) {
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
-        nid.uID = TRAY_ID;
+        nid.uID = id;
         f(&mut nid);
         Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
@@ -369,22 +459,49 @@ pub fn set_tip(text: &str) {
     });
 }
 
-/// 切换图标外观：暂停时灰色，运行时蓝色
+/// 切换图标外观：品牌图标暂停时变灰，开关图标从「暂停」杠换成「播放」三角
 pub fn set_paused(paused: bool) {
     if PAUSED.swap(paused, Ordering::Relaxed) == paused {
         return;
     }
-    let img = if paused { paused_icon() } else { app_icon() };
-    let icon = make_icon(&img);
-    let old = TRAY_ICON.swap(icon as isize, Ordering::Relaxed) as HICON;
-    if !old.is_null() {
-        unsafe {
-            DestroyIcon(old);
+    let brand_img = if paused { paused_icon() } else { app_icon() };
+    let brand = make_icon(&brand_img);
+    let toggle_img = toggle_icon(paused);
+    let toggle = make_icon(&toggle_img);
+    if brand.is_null() || toggle.is_null() {
+        // 图标创建失败就保持旧图标，别把句柄换成空指针
+        PAUSED.store(!paused, Ordering::Relaxed);
+        if !brand.is_null() {
+            unsafe { DestroyIcon(brand) };
+        }
+        if !toggle.is_null() {
+            unsafe { DestroyIcon(toggle) };
+        }
+        return;
+    }
+
+    let old_brand = TRAY_ICON.swap(brand as isize, Ordering::Relaxed) as HICON;
+    let old_toggle = TOGGLE_ICON.swap(toggle as isize, Ordering::Relaxed) as HICON;
+    unsafe {
+        if !old_brand.is_null() {
+            DestroyIcon(old_brand);
+        }
+        if !old_toggle.is_null() {
+            DestroyIcon(old_toggle);
         }
     }
-    modify(|nid| {
-        nid.uFlags = NIF_ICON;
-        nid.hIcon = icon;
+
+    let brand_tip = tip_now();
+    modify_id(ICON_MAIN, |nid| {
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = brand;
+        copy_wide(&mut nid.szTip, &brand_tip);
+    });
+    let toggle_tip = tip_for(ICON_TOGGLE);
+    modify_id(ICON_TOGGLE, |nid| {
+        nid.uFlags = NIF_ICON | NIF_TIP;
+        nid.hIcon = toggle;
+        copy_wide(&mut nid.szTip, &toggle_tip);
     });
 }
 
@@ -471,6 +588,12 @@ unsafe extern "system" fn tray_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar = taskbar_created_message();
+    if taskbar != 0 && msg == taskbar {
+        // 任务栏重建：三个图标都要重新加回去（仍然保持「收进溢出面板」的偏好）
+        add_icons();
+        return 0;
+    }
     match msg {
         WM_TRAY_SHOW => {
             show_main();
@@ -478,11 +601,24 @@ unsafe extern "system" fn tray_proc(
             0
         }
         WM_TRAY => {
-            match lparam as u32 {
-                WM_LBUTTONUP => {
-                    show_main();
-                    push(TrayCmd::Show);
-                }
+            // wParam = 图标 ID，lParam 低字 = 鼠标消息（高字也带图标 ID，只取低字）
+            let id = wparam as u32;
+            crate::win::trace(format!(
+                "托盘回调 id={id} msg={:#06x}",
+                (lparam & 0xffff) as u32
+            ));
+            match (lparam & 0xffff) as u32 {
+                WM_LBUTTONUP => match id {
+                    ICON_TOGGLE => push(TrayCmd::ToggleIntercept),
+                    ICON_SETTINGS => {
+                        show_main();
+                        push(TrayCmd::ShowSettings);
+                    }
+                    _ => {
+                        show_main();
+                        push(TrayCmd::Show);
+                    }
+                },
                 WM_RBUTTONUP | WM_CONTEXTMENU => popup_menu(hwnd),
                 _ => {}
             }
@@ -510,6 +646,21 @@ unsafe fn popup_menu(hwnd: HWND) {
         MF_STRING,
         MENU_SNIP,
         wide_z("截屏选窗  Ctrl+Alt+S").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_UPDATE,
+        wide_z(&format!("检查更新（当前 v{}）", crate::update::CURRENT)).as_ptr(),
+    );
+    let dock_on = crate::win::shared()
+        .map(|s| s.config().dock_visible)
+        .unwrap_or(true);
+    AppendMenuW(
+        menu,
+        MF_STRING | if dock_on { MF_CHECKED } else { 0 },
+        MENU_DOCK,
+        wide_z("桌面悬浮条").as_ptr(),
     );
     AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
     AppendMenuW(menu, MF_STRING, MENU_EXIT, wide_z("退出 PopGuard").as_ptr());
@@ -539,6 +690,11 @@ unsafe fn popup_menu(hwnd: HWND) {
         MENU_SNIP => {
             crate::snip::launch();
         }
+        MENU_UPDATE => {
+            show_main();
+            push(TrayCmd::CheckUpdate);
+        }
+        MENU_DOCK => push(TrayCmd::ToggleDock),
         MENU_EXIT => {
             // 先把主窗口叫醒，UI 线程下一帧取到 Exit 后走正常退出流程（保存配置、移除托盘）；
             // 若 1.5 秒内 UI 没有响应（例如被卡住），由托盘线程兜底强退

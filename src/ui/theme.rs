@@ -456,6 +456,8 @@ select.input{
 button.pill{cursor:pointer}
 button.pill:hover{filter:brightness(.97)}
 .pill.danger{background:var(--danger-soft);color:var(--danger)}
+/* 长文本胶囊（例如更新失败原因）：允许换行，不再撑破卡片 */
+.pill.wrap{white-space:normal;height:auto;min-height:21px;padding:3px 8px;line-height:1.5;max-width:100%;word-break:break-word}
 .pill.ok{background:var(--ok-soft);color:var(--ok)}
 .pill.accent{background:var(--accent-soft);color:var(--accent)}
 .pill.warn{background:var(--warn-soft);color:var(--warn)}
@@ -609,6 +611,9 @@ button.pill:hover{filter:brightness(.97)}
 /* 右贴版位：换行后整行被它占满，内部按钮仍停在右端 */
 .spacer.end{display:flex;justify-content:flex-end;min-width:0}
 .hint{font-size:12px;color:var(--text-faint);line-height:1.7}
+/* 下载进度：底槽 + 填充，total 未知时用一段匀速滑动的条 */
+.updbar{position:relative;height:6px;border-radius:999px;background:var(--surface-3);overflow:hidden;margin:2px 0 10px}
+.updbar>i{position:absolute;top:0;bottom:0;left:0;background:var(--accent);border-radius:999px;transition:width .2s linear}
 /* ---------- 滚动条：Umami 式细轨，滑块留 3px 内缩 ---------- */
 .content::-webkit-scrollbar,.dialog::-webkit-scrollbar,.side-nav::-webkit-scrollbar{width:10px;height:10px}
 .content::-webkit-scrollbar-track,.dialog::-webkit-scrollbar-track,.side-nav::-webkit-scrollbar-track{background:transparent}

@@ -22,6 +22,8 @@ dist/icon-*.png
 # ---- Local runtime state / user-specific config ----
 # 运行时生成的本机配置（窗口主题、用户自定义规则），不入库
 /popguard_config.json
+# 改名前的旧配置名，迁移逻辑会把它接续成 popguard_config.json
+/defilter_config.json
 *.local.json
 *.log
 logs/

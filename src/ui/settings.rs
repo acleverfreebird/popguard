@@ -9,6 +9,7 @@ use dioxus::desktop::WindowCloseBehaviour;
 
 use crate::config::{Config, Theme};
 use crate::ui::{ctx, widgets, SigExt, Store};
+use crate::update::Phase;
 use crate::win;
 
 #[component]
@@ -62,7 +63,8 @@ pub fn SettingsPage() -> Element {
             span { class: "lbl", "最低得分" }
             {widgets::slider(th, 2, 12, !heuristic_on, move |e| {
                 if let Ok(v) = e.value().parse::<i32>() {
-                    s.cfg.edit(|c| c.heuristic_threshold = v);
+                    // 与 config::Config::sanitize 的合法区间保持一致
+                    s.cfg.edit(|c| c.heuristic_threshold = v.clamp(1, 100));
                     s.touch();
                 }
             })}
@@ -114,6 +116,9 @@ pub fn SettingsPage() -> Element {
         {close_to_tray}
         {widgets::hairline()}
         {autostart_row}
+        div { class: "hint",
+            "任务栏右端的托盘区放了三个图标：品牌图标（打开主界面）、拦截开关（点一下暂停/恢复）、滑杆（打开本页）。它们默认收在 Windows 的溢出面板里——点任务栏的 ^ 就能看到；想直接摆在任务栏上，可在「设置 → 个人化 → 任务栏 → 其他系统托盘图标」里打开。"
+        }
     };
 
     // ---- 外观 ----
@@ -121,6 +126,24 @@ pub fn SettingsPage() -> Element {
         "当前显示：{}（系统偏好：{}）",
         if dark { "深色" } else { "浅色" },
         if sys_dark { "深色" } else { "浅色" }
+    );
+    let dock_row = widgets::switch_row(
+        "桌面悬浮条",
+        "可选：在屏幕边缘常驻一条小横条（暂停/恢复拦截、打开设置、打开主界面），鼠标离开会自动缩进屏幕边缘。默认关闭——同样的入口已经在托盘图标里",
+        cfg.dock_visible,
+        move |_| {
+            s.toggle_dock();
+        },
+    );
+    let dock_hide_row = widgets::switch_row(
+        "悬浮条自动缩进",
+        "鼠标移开后 0.65 秒，悬浮条缩进最近的屏幕边缘；关掉则一直完整显示。也可以直接点悬浮条最左边的箭头手动收起",
+        cfg.dock_auto_hide,
+        move |_| {
+            s.cfg.edit(|c| c.dock_auto_hide = !c.dock_auto_hide);
+            s.touch();
+            crate::dock::refresh();
+        },
     );
     let appearance = rsx! {
         div { class: "rowline",
@@ -140,6 +163,10 @@ pub fn SettingsPage() -> Element {
             }
             span { class: "hint", "{theme_note}" }
         }
+        {widgets::hairline()}
+        {dock_row}
+        {widgets::hairline()}
+        {dock_hide_row}
     };
 
     // ---- 配置文件 ----
@@ -187,6 +214,162 @@ pub fn SettingsPage() -> Element {
         div { class: "hint", "修改后 500ms 内自动保存；删除该文件即可恢复默认规则" }
     };
 
+    // ---- 更新 ----
+    let upd = s.upd();
+    let busy = upd.phase.is_busy();
+    let last_check = fmt_ts(upd.checked_at.max(s.cfg().last_update_check));
+    let (state_text, state_tone) = match &upd.phase {
+        Phase::Idle => ("尚未检查".to_string(), ""),
+        Phase::Checking => ("正在检查…".to_string(), ""),
+        Phase::UpToDate => (format!("已是最新版 v{}", upd.current), "ok"),
+        Phase::Available => {
+            let v = upd
+                .latest
+                .as_ref()
+                .map(|r| r.version.clone())
+                .unwrap_or_default();
+            (format!("发现新版本 v{v}"), "accent")
+        }
+        Phase::Downloading { got, total } => {
+            if *total > 0 {
+                (format!("下载中 {:.1} / {:.1} MB", mb(*got), mb(*total)), "")
+            } else {
+                (format!("下载中 {:.1} MB", mb(*got)), "")
+            }
+        }
+        Phase::Ready => ("更新包已就绪".to_string(), "ok"),
+        Phase::Failed { stage, message } => {
+            (ellipsize(&format!("{stage}：{message}"), 120), "danger")
+        }
+    };
+    // 失败原因可能很长：单独用可换行的胶囊，避免撑破卡片
+    let state_pill: Element = if state_tone == "danger" {
+        let tip = state_text.clone();
+        rsx! { span { class: "pill danger wrap", title: "{tip}", "{state_text}" } }
+    } else {
+        widgets::pill(&state_text, state_tone)
+    };
+
+    let progress: Option<(String, String)> = match &upd.phase {
+        Phase::Downloading { got, total } if *total > 0 => {
+            let pct = (*got as f64 / *total as f64 * 100.0).clamp(0.0, 100.0);
+            Some((format!("{pct:.1}%"), format!("width:{pct:.1}%")))
+        }
+        _ => None,
+    };
+
+    let check_btn = widgets::ghost_btn(
+        if busy { "检查中…" } else { "检查更新" },
+        busy,
+        "向 GitHub Releases 查询最新版本（每 24 小时最多自动检查一次）",
+        move |_| s.check_update(),
+    );
+    let action_btn: Element = match &upd.phase {
+        Phase::Ready => widgets::primary_btn(
+            "立即重启并安装",
+            false,
+            "退出 PopGuard 并运行更新：安装版静默覆盖安装，便携版替换 exe 后自动重启",
+            move |_| s.install_update(),
+        ),
+        Phase::Available => widgets::primary_btn(
+            "下载更新",
+            false,
+            "下载到临时目录；下载完再点「立即重启并安装」",
+            move |_| s.download_update(),
+        ),
+        // 下载失败但已经知道有新版本：给一个直接重试的入口
+        Phase::Failed { .. } if upd.latest.is_some() => widgets::primary_btn(
+            "重试下载",
+            false,
+            "重新下载这个版本（检查本身失败时先点「检查更新」）",
+            move |_| s.download_update(),
+        ),
+        _ => rsx! {},
+    };
+    let release_row: Element = match &upd.latest {
+        Some(rel) => {
+            let notes = truncate_chars(&rel.notes, 1600);
+            let has_notes = !notes.trim().is_empty();
+            let asset = rel.asset.clone();
+            let size = if rel.size > 0 {
+                format!("{:.1} MB", mb(rel.size))
+            } else {
+                "大小未知".to_string()
+            };
+            rsx! {
+                div { class: "rowline",
+                    span { class: "hint",
+                        "最新版本 v{rel.version} · {asset} · {size}"
+                    }
+                    if upd.checksum {
+                        {widgets::pill("SHA256 已校验", "ok")}
+                    }
+                }
+                if has_notes {
+                    details { class: "acc",
+                        summary { "更新说明" }
+                        div {
+                            class: "hint",
+                            style: "white-space:pre-wrap;max-height:220px;overflow:auto",
+                            "{notes}"
+                        }
+                    }
+                }
+            }
+        }
+        None => rsx! {
+            div { class: "hint", "还没有查询过发布信息" }
+        },
+    };
+    let progress_row: Element = match progress {
+        Some((label, style)) => rsx! {
+            div { class: "updbar", title: "下载进度 {label}",
+                i { style: "{style}" }
+            }
+        },
+        None => rsx! {},
+    };
+    let auto_check = widgets::switch_row(
+        "启动时自动检查更新",
+        "程序启动 4 秒后在后台向 GitHub Releases 查询一次，24 小时内不重复检查；静默启动（开机自启）同样生效，发现新版本时用托盘气泡提示",
+        cfg.auto_update_check,
+        move |_| {
+            s.cfg.edit(|c| c.auto_update_check = !c.auto_update_check);
+            s.touch();
+        },
+    );
+    let auto_download = widgets::switch_row(
+        "发现更新后自动下载",
+        "只下载不安装：下载完成后在设置页点「立即重启并安装」才会真正替换程序，避免打断正在使用的窗口拦截",
+        cfg.auto_update_download,
+        move |_| {
+            s.cfg.edit(|c| c.auto_update_download = !c.auto_update_download);
+            s.touch();
+        },
+    );
+    let update_block = rsx! {
+        div { class: "rowline",
+            span { class: "hint", "当前版本 v{upd.current} · {upd.mode.label()}" }
+            {state_pill}
+            div { class: "spacer" }
+            div {
+                style: "display:flex;align-items:center;gap:8px;flex:0 0 auto",
+                {action_btn}
+            }
+        }
+        {progress_row}
+        {release_row}
+        {widgets::hairline()}
+        {auto_check}
+        {widgets::hairline()}
+        {auto_download}
+        div { class: "rowline",
+            span { class: "hint", "上次检查：{last_check}。更新包下载到系统临时目录，安装前请保留当前版本以便回滚。" }
+            div { class: "spacer" }
+            {widgets::text_btn("打开发布页", "", "在浏览器中打开发布页，可手动下载安装包或便携版", move |_| s.open_releases())}
+        }
+    };
+
     // ---- 关于 ----
     let version = env!("CARGO_PKG_VERSION");
     let about = rsx! {
@@ -219,7 +402,46 @@ pub fn SettingsPage() -> Element {
             {widgets::section("托盘与启动", None, rsx! {}, startup)}
             {widgets::section("外观", None, rsx! {}, appearance)}
             {widgets::section("配置文件", None, rsx! {}, config_block)}
+            {widgets::section("更新", None, rsx! { {check_btn} }, update_block)}
             {widgets::section("关于", None, rsx! {}, about)}
         }
     }
+}
+
+/// 字节 → MB（保留 1 位小数由调用方的格式串负责）
+fn mb(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0)
+}
+
+/// unix 秒 → 本地时间文案；0 表示从未检查
+fn fmt_ts(ts: i64) -> String {
+    use chrono::TimeZone;
+    if ts <= 0 {
+        return "从未检查".into();
+    }
+    chrono::Local
+        .timestamp_opt(ts, 0)
+        .single()
+        .map(|d| d.format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_else(|| "—".into())
+}
+
+/// 按字符（不是字节）截断，避免切碎中文
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push_str("\n…（完整说明见发布页）");
+    out
+}
+
+/// 单行截断：只补省略号，用于状态胶囊里的短提示
+fn ellipsize(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
 }

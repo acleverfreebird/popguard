@@ -3,12 +3,13 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod dock;
 mod snip;
 mod tray;
 mod ui;
+mod update;
 mod win;
 
-use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 
 use dioxus::desktop::{Config as DesktopConfig, LogicalSize, WindowBuilder, WindowCloseBehaviour};
@@ -21,6 +22,20 @@ fn has_flag(name: &str) -> bool {
     std::env::args()
         .skip(1)
         .any(|a| a.eq_ignore_ascii_case(name))
+}
+
+/// 启动期致命错误：进程是 GUI 子系统、没有控制台，用系统对话框把原因交给用户，
+/// 而不是静默退出让人以为「双击没反应」。
+fn fatal_box(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            wide(message).as_ptr(),
+            wide("PopGuard").as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 /// `--console`：给 GUI 子系统进程挂一个控制台（优先接父进程，没有就新建），用于调试输出
@@ -53,14 +68,17 @@ fn attach_console() {
 }
 
 fn already_running() -> bool {
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::Threading::CreateMutexW;
     let name = wide("Local\\PopGuard_Singleton_v1");
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
         if h.is_null() {
-            return false;
+            // 5 = ERROR_ACCESS_DENIED：同名互斥体已存在但当前权限打不开，
+            // 这仍然是「已有实例」，不能让第二个实例再起一套监控
+            return GetLastError() == 5;
         }
-        windows_sys::Win32::Foundation::GetLastError() == 183 // ERROR_ALREADY_EXISTS
+        GetLastError() == 183 // ERROR_ALREADY_EXISTS
     }
 }
 
@@ -86,7 +104,8 @@ fn main() {
     let path = config::config_path();
     let cfg = config::load(&path);
 
-    let (tx, rx) = channel();
+    // 日志通道有界：界面线程卡住 / 弹窗风暴时宁可丢日志，也不让内存无上限增长
+    let (tx, rx) = std::sync::mpsc::sync_channel(2048);
     let shared = Arc::new(win::Shared::new(cfg.clone(), tx));
     if !win::start(shared.clone()) {
         eprintln!("窗口监控线程启动失败");
@@ -109,6 +128,10 @@ fn main() {
         silent,
         initial: cfg,
     });
+
+    // 桌面悬浮条：独立线程 + 原生 GDI 窗口，与 WebView 主界面互不影响。
+    // 放在 install_ctx 之后：它要从进程上下文里取配置路径与共享状态。
+    dock::start();
 
     // 窗口：尺寸 / 最小尺寸 / 标题 / 静默启动时创建但不显示
     let window = WindowBuilder::new()
@@ -142,7 +165,18 @@ fn main() {
              --disable-backgrounding-occluded-windows",
         );
 
-    dioxus::LaunchBuilder::new()
-        .with_cfg(desktop)
-        .launch(ui::root);
+    // WebView2 缺失 / 渲染进程初始化失败时，Dioxus 会在 launch 里 panic。
+    // 兜住它并给出可读提示，避免「双击 exe 什么都没有发生」。
+    let launched = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        dioxus::LaunchBuilder::new()
+            .with_cfg(desktop)
+            .launch(ui::root);
+    }));
+    if launched.is_err() {
+        fatal_box(
+            "界面启动失败：WebView2 运行时不可用或初始化被拦截。\n\n\
+             可安装 Microsoft Edge WebView2 Runtime 后重新启动 PopGuard。",
+        );
+        std::process::exit(1);
+    }
 }

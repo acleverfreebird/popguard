@@ -94,14 +94,23 @@ pub fn launch() -> bool {
     let spawned = std::thread::Builder::new()
         .name("popguard-snip".into())
         .spawn(|| {
-            let outcome = run();
-            RUNNING.store(false, Ordering::SeqCst);
-            if let Ok(mut q) = QUEUE.lock() {
-                if q.len() >= 8 {
-                    q.remove(0);
+            // 无论正常结束、提前返回还是 panic，都必须把 RUNNING 复位，
+            // 否则截图功能会永久锁死（用户只能重启程序）
+            struct Reset(());
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    RUNNING.store(false, Ordering::SeqCst);
                 }
-                q.push(outcome);
             }
+            let _reset = Reset(());
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                .unwrap_or_else(|_| Outcome::Failed("截屏模块内部错误".into()));
+            let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= 8 {
+                q.remove(0);
+            }
+            q.push(outcome);
+            drop(q);
             wake();
         });
     if spawned.is_err() {
@@ -113,11 +122,8 @@ pub fn launch() -> bool {
 
 /// 取出已完成的选择结果（UI 每帧调用）
 pub fn drain() -> Vec<Outcome> {
-    let mut out = Vec::new();
-    if let Ok(mut q) = QUEUE.lock() {
-        out.append(&mut *q);
-    }
-    out
+    let mut q = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *q)
 }
 
 // ---------- 线程内状态 ----------
@@ -261,21 +267,37 @@ impl Drop for State {
 
 // ---------- 主流程 ----------
 
+/// 截屏期间临时隐藏主窗口，并在任何退出路径（含 panic）把它恢复回来。
+/// 以前恢复代码写在 `with_overlay()` 之后，一旦中途 panic，主窗口会一直隐藏，
+/// 用户只能去托盘里再点一次。
+struct RestoreMain(HWND);
+
+impl Drop for RestoreMain {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        unsafe {
+            ShowWindow(self.0, SW_SHOW);
+            SetForegroundWindow(self.0);
+        }
+    }
+}
+
 fn run() -> Outcome {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let main = find_main_window();
-        let hidden = !main.is_null() && IsWindowVisible(main) != 0 && IsIconic(main) == 0;
-        if hidden {
+        let restore = if !main.is_null() && IsWindowVisible(main) != 0 && IsIconic(main) == 0 {
             ShowWindow(main, SW_HIDE);
             // 等 DWM 把主窗口淡出，避免截进自己
             std::thread::sleep(Duration::from_millis(220));
-        }
+            Some(RestoreMain(main))
+        } else {
+            None
+        };
         let outcome = with_overlay();
-        if hidden {
-            ShowWindow(main, SW_SHOW);
-            SetForegroundWindow(main);
-        }
+        drop(restore);
         outcome
     }
 }
@@ -431,7 +453,13 @@ unsafe fn with_overlay() -> Outcome {
     UpdateWindow(hwnd);
 
     let mut msg: MSG = zeroed();
-    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+    loop {
+        let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+        if r == 0 || r == -1 {
+            // 0 = WM_QUIT；-1 = 消息循环错误。两种都按「本次取消」收尾，
+            // 不能让线程卡在一个永远不会再有消息的循环里。
+            break;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
@@ -781,6 +809,13 @@ unsafe fn build_picked(st: &State, hwnd: HWND) -> Option<Picked> {
 }
 
 unsafe fn crop_preview(st: &State, wx: i32, wy: i32, ww: i32, wh: i32) -> Preview {
+    if st.orig.bits.is_null() || st.vw <= 0 || st.vh <= 0 {
+        return Preview {
+            width: 0,
+            height: 0,
+            rgba: Vec::new(),
+        };
+    }
     let mut left = wx.max(st.vx);
     let mut top = wy.max(st.vy);
     let mut right = (wx + ww).min(st.vx + st.vw);
@@ -809,11 +844,17 @@ unsafe fn crop_preview(st: &State, wx: i32, wy: i32, ww: i32, wh: i32) -> Previe
     let dw = ((sw as f32 * scale).round() as i32).max(1);
     let dh = ((sh as f32 * scale).round() as i32).max(1);
     let mut rgba = Vec::with_capacity((dw * dh * 4) as usize);
+    let total = (st.vw as usize) * (st.vh as usize);
     for y in 0..dh {
-        let sy = top - st.vy + y * sh / dh;
+        let sy = (top - st.vy + y * sh / dh).clamp(0, st.vh - 1);
         for x in 0..dw {
-            let sx = left - st.vx + x * sw / dw;
-            let c = *st.orig.bits.add((sy * st.vw + sx) as usize);
+            let sx = (left - st.vx + x * sw / dw).clamp(0, st.vw - 1);
+            let idx = sy as usize * st.vw as usize + sx as usize;
+            let c = if idx < total {
+                *st.orig.bits.add(idx)
+            } else {
+                0
+            };
             rgba.push(((c >> 16) & 0xFF) as u8);
             rgba.push(((c >> 8) & 0xFF) as u8);
             rgba.push((c & 0xFF) as u8);

@@ -180,7 +180,7 @@ pub fn RulesPage() -> Element {
     // ---- 规则表 ----
     let mut rows: Vec<Element> = Vec::new();
     for (idx, rule) in visible.iter().cloned() {
-        rows.push(rule_row(s, idx, rule, total));
+        rows.push(rule_row(s, idx, rule));
     }
     let body: Element = if total == 0 {
         widgets::empty_state(
@@ -224,7 +224,7 @@ pub fn RulesPage() -> Element {
     }
 }
 
-fn rule_row(s: Store, idx: usize, rule: Rule, total: usize) -> Element {
+fn rule_row(s: Store, idx: usize, rule: Rule) -> Element {
     let accent = if !rule.enabled {
         None
     } else if rule.kind == RuleKind::Black {
@@ -299,16 +299,22 @@ fn rule_row(s: Store, idx: usize, rule: Rule, total: usize) -> Element {
             div { class: "cell center",
                 div { class: "order",
                     {widgets::icon_btn("▲", "", "上移：更早匹配", move |_| {
-                        if idx > 0 {
-                            s.cfg.edit(|c| c.rules.swap(idx, idx - 1));
-                            s.touch();
-                        }
+                        // 用当前列表长度判界：渲染快照与点击之间列表可能已被删改，
+                        // 直接 swap(idx, idx-1) 会在越界时 panic
+                        s.cfg.edit(|c| {
+                            if idx > 0 && idx < c.rules.len() {
+                                c.rules.swap(idx, idx - 1);
+                            }
+                        });
+                        s.touch();
                     })}
                     {widgets::icon_btn("▼", "", "下移：更晚匹配", move |_| {
-                        if idx + 1 < total {
-                            s.cfg.edit(|c| c.rules.swap(idx, idx + 1));
-                            s.touch();
-                        }
+                        s.cfg.edit(|c| {
+                            if idx + 1 < c.rules.len() {
+                                c.rules.swap(idx, idx + 1);
+                            }
+                        });
+                        s.touch();
                     })}
                 }
             }

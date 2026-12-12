@@ -1,13 +1,13 @@
 //! Win32 侧：窗口枚举、属性读取、销毁动作，以及基于 SetWinEventHook 的全局窗口监控线程。
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, FALSE, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
+    CloseHandle, GetLastError, GlobalFree, FALSE, HANDLE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
@@ -40,6 +40,14 @@ use crate::config::{Action, Config, RuleKind};
 const EVENT_OBJECT_SHOW: u32 = 0x8002;
 const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+/// 窗口显示后延迟读属性的时间：不少广告窗先建窗、后写标题
+const PROCESS_DELAY: Duration = Duration::from_millis(90);
+/// 判定任务队列上限：广告软件短时间内连弹几十个窗时，宁可丢弃超额事件，
+/// 也不能像以前那样「一个事件起一个线程」把进程拖进线程风暴
+const PROCESS_QUEUE_CAP: usize = 256;
+/// 判定工作线程数：单次「关闭」动作会 sleep 150ms 复查，串行一个线程会被拖住
+const PROCESS_WORKERS: usize = 4;
 
 /// 系统自身窗口 / 桌面元素：永不处理
 const IGNORED_EXE: &[&str] = &[
@@ -85,7 +93,7 @@ fn trace_enabled() -> bool {
     })
 }
 
-fn trace(msg: impl AsRef<str>) {
+pub(crate) fn trace(msg: impl AsRef<str>) {
     if trace_enabled() {
         eprintln!("[trace {}] {}", now_str(), msg.as_ref());
     }
@@ -126,8 +134,9 @@ pub struct LogItem {
 }
 
 pub struct Shared {
-    pub cfg: RwLock<Config>,
-    pub tx: Sender<LogItem>,
+    /// `Arc<Config>`：窗口事件线程只读不克隆；改配置时整体替换，读侧不受写侧影响
+    pub cfg: RwLock<Arc<Config>>,
+    pub tx: SyncSender<LogItem>,
     pub hits: AtomicU64,
     pub seen: AtomicU64,
     /// 全局热键 Ctrl+Alt+P 的临时暂停（与配置里的总开关互相独立）
@@ -135,9 +144,9 @@ pub struct Shared {
 }
 
 impl Shared {
-    pub fn new(cfg: Config, tx: Sender<LogItem>) -> Self {
+    pub fn new(cfg: Config, tx: SyncSender<LogItem>) -> Self {
         Self {
-            cfg: RwLock::new(cfg),
+            cfg: RwLock::new(Arc::new(cfg)),
             tx,
             hits: AtomicU64::new(0),
             seen: AtomicU64::new(0),
@@ -146,15 +155,29 @@ impl Shared {
     }
 
     pub fn config(&self) -> Config {
-        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .clone()
+    }
+
+    /// 持锁读配置，不复制规则表。窗口事件每秒可达上千次，一次 `Config::clone`
+    /// 会把整张规则表（含每条规则的 String）重新分配一遍。
+    pub fn with_config<R>(&self, f: impl FnOnce(&Config) -> R) -> R {
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        f(guard.as_ref())
     }
 
     pub fn set_config(&self, cfg: Config) {
-        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(cfg);
     }
 }
 
 static SHARED: OnceLock<Arc<Shared>> = OnceLock::new();
+/// 主窗口句柄缓存：UI tick 每 150ms 都会问一次「主窗口可见吗」，
+/// 每次 EnumWindows 再逐个校验没必要。句柄失效（窗口重建）时自动回退枚举。
+static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 pub fn shared() -> Option<&'static Arc<Shared>> {
     SHARED.get()
@@ -233,7 +256,16 @@ unsafe fn hook_loop() {
     }
 
     let mut msg: MSG = std::mem::zeroed();
-    while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+    loop {
+        let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+        if r == 0 {
+            break; // WM_QUIT
+        }
+        if r == -1 {
+            // 消息循环出错：继续跑下去只会空转，直接退出并回收资源
+            eprintln!("GetMessageW failed: {}", GetLastError());
+            break;
+        }
         if msg.message == WM_HOTKEY {
             match msg.wParam as i32 {
                 HOTKEY_PAUSE => {
@@ -255,6 +287,47 @@ unsafe fn hook_loop() {
     UnregisterHotKey(std::ptr::null_mut(), HOTKEY_PAUSE);
     UnregisterHotKey(std::ptr::null_mut(), HOTKEY_SNIP);
     UnhookWinEvent(hook);
+}
+
+/// 判定任务的有界队列。
+///
+/// 旧实现对每个 `EVENT_OBJECT_SHOW` 都 `thread::spawn` 一个线程再 sleep 90ms：
+/// 一个会反复显示/隐藏的广告窗或一次批量弹窗就能在几秒内堆出上百个线程。
+/// 现在改成固定 4 个工作线程 + 256 容量队列，队列满时丢弃并记 trace。
+fn process_queue() -> Option<&'static std::sync::mpsc::SyncSender<isize>> {
+    static Q: OnceLock<Option<std::sync::mpsc::SyncSender<isize>>> = OnceLock::new();
+    Q.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<isize>(PROCESS_QUEUE_CAP);
+        let rx = Arc::new(Mutex::new(rx));
+        let mut started = 0usize;
+        for idx in 0..PROCESS_WORKERS {
+            let rx = rx.clone();
+            let spawned = std::thread::Builder::new()
+                .name(format!("popguard-judge-{idx}"))
+                .spawn(move || loop {
+                    let key = {
+                        let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                        match guard.recv() {
+                            Ok(k) => k,
+                            Err(_) => return, // 发送端已全部释放
+                        }
+                    };
+                    std::thread::sleep(PROCESS_DELAY);
+                    // 单次判定出错（含 panic）不应带走工作线程
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| process(key)));
+                });
+            if spawned.is_ok() {
+                started += 1;
+            }
+        }
+        if started == 0 {
+            eprintln!("窗口判定线程启动失败，弹窗拦截不可用");
+            None
+        } else {
+            Some(tx)
+        }
+    })
+    .as_ref()
 }
 
 unsafe extern "system" fn win_event_proc(
@@ -284,11 +357,18 @@ unsafe extern "system" fn win_event_proc(
             m.retain(|_, t| t.elapsed() < Duration::from_secs(120));
         }
     }
-    // 延迟判定：不少广告窗先建窗、后写标题，立即读会拿到空标题
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(90));
-        process(key);
-    });
+    match process_queue() {
+        Some(q) => {
+            if q.try_send(key).is_err() {
+                trace(format!("#{key:x} 判定队列已满，丢弃该事件"));
+            }
+        }
+        None => {
+            // 线程池没能建立：退化为同步判定（会阻塞 hook 回调，但至少功能还在）
+            std::thread::sleep(PROCESS_DELAY);
+            process(key);
+        }
+    }
 }
 
 fn process(raw: isize) {
@@ -321,8 +401,7 @@ fn process(raw: isize) {
             return;
         }
 
-        let cfg = shared.config();
-        let learn = cfg.learn_mode;
+        let learn = shared.with_config(|c| c.learn_mode);
 
         if learn {
             let mut m = logged_once().lock().unwrap_or_else(|e| e.into_inner());
@@ -337,7 +416,7 @@ fn process(raw: isize) {
                 }
                 drop(m);
                 shared.seen.fetch_add(1, Ordering::Relaxed);
-                let _ = shared.tx.send(LogItem {
+                let _ = shared.tx.try_send(LogItem {
                     ts: now_str(),
                     hit: false,
                     action: "记录".into(),
@@ -351,39 +430,40 @@ fn process(raw: isize) {
             }
         }
 
-        if !cfg.intercept_enabled || shared.paused.load(Ordering::Relaxed) {
+        if !shared.with_config(|c| c.intercept_enabled) || shared.paused.load(Ordering::Relaxed) {
             trace("  -> intercept disabled/paused");
             return;
         }
 
-        // 1) 白名单优先
-        if cfg.rules.iter().any(|r| {
-            r.enabled && r.kind == RuleKind::White && r.matches(&info.title, &info.class, &info.exe)
-        }) {
-            return;
-        }
-
-        // 2) 黑名单规则
-        let mut hit: Option<(Action, String)> = None;
-        for r in cfg
-            .rules
-            .iter()
-            .filter(|r| r.enabled && r.kind == RuleKind::Black)
-        {
-            if r.matches(&info.title, &info.class, &info.exe) {
-                let scope = r.scope.label();
-                hit = Some((r.action, format!("规则「{}」·{}", r.pattern, scope)));
-                break;
+        // 规则判定整段持读锁完成，不复制规则表（事件频率远高于配置修改频率）
+        let hit = shared.with_config(|cfg| {
+            // 1) 白名单优先
+            if cfg.rules.iter().any(|r| {
+                r.enabled
+                    && r.kind == RuleKind::White
+                    && r.matches(&info.title, &info.class, &info.exe)
+            }) {
+                return None;
             }
-        }
 
-        // 3) 启发式（默认关闭）
-        if hit.is_none() && cfg.heuristic && info.score >= cfg.heuristic_threshold {
-            if info.has_owner {
-                return;
+            // 2) 黑名单规则
+            for r in cfg
+                .rules
+                .iter()
+                .filter(|r| r.enabled && r.kind == RuleKind::Black)
+            {
+                if r.matches(&info.title, &info.class, &info.exe) {
+                    let scope = r.scope.label();
+                    return Some((r.action, format!("规则「{}」·{}", r.pattern, scope)));
+                }
             }
-            hit = Some((Action::Hide, format!("启发式评分 {}", info.score)));
-        }
+
+            // 3) 启发式（默认关闭）：有 owner 的窗口是对话框 / 子窗，不算弹窗
+            if cfg.heuristic && info.score >= cfg.heuristic_threshold && !info.has_owner {
+                return Some((Action::Hide, format!("启发式评分 {}", info.score)));
+            }
+            None
+        });
 
         let Some((action, reason)) = hit else {
             trace("  -> no rule matched");
@@ -396,7 +476,7 @@ fn process(raw: isize) {
             action.label()
         ));
         shared.hits.fetch_add(1, Ordering::Relaxed);
-        let _ = shared.tx.send(LogItem {
+        let _ = shared.tx.try_send(LogItem {
             ts: now_str(),
             hit: true,
             action: if ok {
@@ -603,7 +683,7 @@ pub fn perform_async_with(info: &WinInfo, action: Action, reason: &str) {
         let hwnd: HWND = raw as HWND;
         let ok = perform(action, hwnd, pid);
         if let Some(s) = shared() {
-            let _ = s.tx.send(LogItem {
+            let _ = s.tx.try_send(LogItem {
                 action: if ok {
                     item.action
                 } else {
@@ -621,12 +701,8 @@ pub fn top_windows() -> Vec<WinInfo> {
     unsafe {
         EnumWindows(Some(enum_proc), &mut v as *mut _ as LPARAM);
     }
-    v.sort_by(|a, b| {
-        a.exe
-            .to_lowercase()
-            .cmp(&b.exe.to_lowercase())
-            .then(a.title.cmp(&b.title))
-    });
+    // 排序键只算一次：比较函数里反复 to_lowercase() 会分配 O(n log n) 次
+    v.sort_by_cached_key(|w| (w.exe.to_lowercase(), w.title.clone()));
     v
 }
 
@@ -809,7 +885,16 @@ pub fn set_main_window_icon(icon: HICON) {
 /// 把文本写进剪贴板（UTF-16）。失败返回 false
 pub fn set_clipboard_text(text: &str) -> bool {
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
+        // 剪贴板是全局独占资源：别的程序正在读写时 OpenClipboard 会失败，短暂重试
+        let mut opened = false;
+        for _ in 0..3 {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !opened {
             return false;
         }
         EmptyClipboard();
@@ -819,10 +904,18 @@ pub fn set_clipboard_text(text: &str) -> bool {
         let mut ok = false;
         if !handle.is_null() {
             let dst = GlobalLock(handle) as *mut u16;
-            if !dst.is_null() {
+            if dst.is_null() {
+                // 锁失败时这块内存仍归本进程，必须自己释放
+                GlobalFree(handle);
+            } else {
                 std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
                 GlobalUnlock(handle);
-                ok = !SetClipboardData(CF_UNICODETEXT as u32, handle).is_null();
+                if SetClipboardData(CF_UNICODETEXT as u32, handle).is_null() {
+                    // 只有成功交给系统后所有权才转移；失败要自己释放
+                    GlobalFree(handle);
+                } else {
+                    ok = true;
+                }
             }
         }
         CloseClipboard();
@@ -853,12 +946,32 @@ pub(crate) fn find_main_window() -> HWND {
 
 /// 找到本进程的主窗口（有标题栏、有标题；隐藏到托盘后同样能找到）
 pub(crate) fn own_main_window() -> HWND {
+    let pid = unsafe { GetCurrentProcessId() };
+    let cached = MAIN_HWND.load(Ordering::Relaxed) as HWND;
+    if !cached.is_null() {
+        let mut p = 0u32;
+        let alive = unsafe {
+            if IsWindow(cached) != 0 {
+                GetWindowThreadProcessId(cached, &mut p);
+                p == pid
+            } else {
+                false
+            }
+        };
+        if alive {
+            return cached;
+        }
+        MAIN_HWND.store(0, Ordering::Relaxed);
+    }
     let mut ctx = OwnCtx {
-        pid: unsafe { GetCurrentProcessId() },
+        pid,
         out: std::ptr::null_mut(),
     };
     unsafe {
         EnumWindows(Some(own_proc), &mut ctx as *mut _ as LPARAM);
+    }
+    if !ctx.out.is_null() {
+        MAIN_HWND.store(ctx.out as isize, Ordering::Relaxed);
     }
     ctx.out
 }
